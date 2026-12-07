@@ -61,7 +61,7 @@ async function setupHarness(opts: { hasUI: boolean }): Promise<Harness> {
 			if (typeof act === "function") {
 				return act();
 			}
-			return act ?? { content: [{ type: "text", text: '{"shouldBlock": false}' }] };
+			return act ?? { content: [{ type: "text", text: '{"shouldBlock": false, "reason": "routine test command"}' }] };
 		},
 	};
 
@@ -129,7 +129,7 @@ test("Stage 1 遇到 402 Insufficient Balance 触发 UI 告警且控制台零直
 	// Stage 1 返回 402 错误响应，Stage 2 正常判定安全放行
 	h.setQueue([
 		err402,
-		{ content: [{ type: "text", text: '{"shouldBlock": false}' }] },
+		{ content: [{ type: "text", text: '{"shouldBlock": false, "reason": "routine test command"}' }] },
 	]);
 
 	const originalError = console.error;

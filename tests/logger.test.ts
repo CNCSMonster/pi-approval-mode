@@ -58,6 +58,41 @@ test("logger - 异常对象格式化 (Error 堆栈 / 对象 JSON / 基本类型)
 	assert.match(logs[2], /raw string error/);
 });
 
+test("logger - 消息与异常对象写入前统一深度脱敏", () => {
+	const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-logger-scrub-test-"));
+	const targetLogFile = path.join(tempDir, "approval.log");
+	const originalEnv = process.env.PI_APPROVAL_MODE_LOG_PATH;
+	const apiToken = "sk-abcdefghijklmnopqrstuvwxyz";
+	const jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.signatureplaceholder";
+	const uriPassword = "hunter2";
+
+	try {
+		process.env.PI_APPROVAL_MODE_LOG_PATH = targetLogFile;
+		clearRecentLogs();
+
+		logClassifierWarn(`upstream failed API_KEY=${apiToken} at https://user:${uriPassword}@example.com`);
+		logClassifierError("upstream error", { token: jwt, detail: `API_KEY=${apiToken}` });
+
+		const recent = getRecentLogs().join("\n");
+		const persisted = fs.readFileSync(targetLogFile, "utf8");
+		for (const original of [apiToken, jwt, uriPassword]) {
+			assert.ok(!recent.includes(original), `内存日志不得包含原文: ${original}`);
+			assert.ok(!persisted.includes(original), `持久化日志不得包含原文: ${original}`);
+		}
+		assert.match(recent, /\[REDACTED:api-token:\d+\]/);
+		assert.match(recent, /\[REDACTED:jwt:\d+\]/);
+		assert.match(recent, /\[REDACTED:uri-credential:\d+\]/);
+		assert.match(persisted, /\[REDACTED:jwt:\d+\]/);
+	} finally {
+		if (originalEnv !== undefined) {
+			process.env.PI_APPROVAL_MODE_LOG_PATH = originalEnv;
+		} else {
+			delete process.env.PI_APPROVAL_MODE_LOG_PATH;
+		}
+		fs.rmSync(tempDir, { recursive: true, force: true });
+	}
+});
+
 test("logger - 环境变量覆写日志路径与持久化文件写入", () => {
 	const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-logger-test-"));
 	const targetLogFile = path.join(tempDir, "custom-sub", "approval.log");

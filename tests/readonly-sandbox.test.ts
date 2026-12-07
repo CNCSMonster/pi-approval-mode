@@ -84,12 +84,14 @@ test("readonly-sandbox - wrapReadOnlyBashCommand 沙盒包装命令与单引号�
 	assert.match(macWrapped.command, /^sandbox-exec -p '\(version 1\)\(allow default\)\(deny file-write\*\)'/);
 	assert.ok(macWrapped.command.includes("'\\''hello world'\\''"));
 
-	// Linux Tier 1 bwrap
+	// Linux Tier 1 bwrap：按 A1 白名单只读挂载（不再整树 --ro-bind / /）
 	const bwrapCap: SandboxCapability = { platform: "linux", tier: "tier1_bwrap", isSandboxSupported: true };
 	const linuxWrapped = wrapReadOnlyBashCommand(rawCmd, bwrapCap);
 	assert.equal(linuxWrapped.sandboxed, true);
 	assert.equal(linuxWrapped.tier, "tier1_bwrap");
-	assert.match(linuxWrapped.command, /^bwrap --ro-bind \/ \/ --dev \/dev --proc \/proc/);
+	assert.match(linuxWrapped.command, /^bwrap '--ro-bind' '\/usr' '\/usr'/);
+	assert.equal(linuxWrapped.command.includes("'/' '/'"), false, "不得再整树全盘 --ro-bind / /");
+	assert.match(linuxWrapped.command, /'--unshare-net'/);
 
 	// Tier 2 降级模式不包装原生命令
 	const tier2Cap: SandboxCapability = { platform: "win32", tier: "tier2_allowlist", isSandboxSupported: false };

@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { Buffer } from "node:buffer";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -181,6 +181,40 @@ test("事件 A - 入口写入物理事实全集（环境/分类器配置/策略 
 	}
 });
 
+test("FS Oracle 快照边界 - 新文件祖先解析、悬垂链接、解析失败、缺失路径与非路径工具", async () => {
+	const home = makeHome();
+	try {
+		const cwd = join(home, "repo");
+		mkdirSync(cwd, { recursive: true });
+		symlinkSync("missing-target", join(cwd, "dangling"));
+		symlinkSync("loop", join(cwd, "loop"));
+		const engine = makeEngine(home);
+		const input = (overrides: Partial<CaptureCallInput>) => makeInput({
+			...overrides,
+			environment: { ...makeInput().environment, cwd },
+		});
+
+		const fresh = engine.startCall(input({ toolName: "read", rawArguments: { path: "new.txt" } }));
+		const dangling = engine.startCall(input({ toolName: "read", rawArguments: { path: "dangling" } }));
+		const loop = engine.startCall(input({ toolName: "read", rawArguments: { path: "loop" } }));
+		const missing = engine.startCall(input({ toolName: "read", rawArguments: {} }));
+		const nonPath = engine.startCall(input({ toolName: "bash", rawArguments: { command: "echo ok" } }));
+		assert.ok(fresh && dangling && loop && missing && nonPath);
+		await engine.flush();
+		const records = readAllRecords(home);
+		const a = (handle: { callId: string }) => records.find((r) => r.eventType === "tool_call_captured" && r.callId === handle.callId);
+		assert.equal(a(fresh!).fsResolutionOracle.resolvedFrom, "ancestor");
+		assert.equal(a(fresh!).fsResolutionOracle.targetPath, "new.txt");
+		assert.equal(a(dangling!).fsResolutionOracle.danglingSymlink, true);
+		assert.equal(a(loop!).fsResolutionOracle.resolutionFailed, true);
+		assert.equal(a(missing!).fsOracleMissing, true);
+		assert.equal(a(nonPath!).fsResolutionOracle, undefined);
+		assert.equal(a(nonPath!).fsOracleMissing, undefined);
+	} finally {
+		rmSync(home, { recursive: true, force: true });
+	}
+});
+
 test("全字段脱敏回归：A/B 落盘零明文凭据（工具入参/会话分支/规则文本/模型输出）", async () => {
 	const home = makeHome();
 	try {
@@ -255,6 +289,17 @@ test("终局归因 - 系统阻断四因与放行四类、人工路径、派生�
 		);
 		h4!.finishBlocked();
 
+		const h4b = engine.startCall(
+			makeInput({ environment: { ...makeInput().environment, approvalMode: "dontAsk" } }),
+		);
+		h4b!.finishBlocked();
+
+		const h4c = engine.startCall(
+			makeInput({ environment: { ...makeInput().environment, approvalMode: "dontAsk" } }),
+		);
+		h4c!.noteBlockedReason("path_resolution_failed");
+		h4c!.finishBlocked();
+
 		const h5 = engine.startCall(makeInput());
 		h5!.noteClassifier({ stage: "fast", shouldBlock: false });
 		h5!.finishAllowed();
@@ -266,6 +311,10 @@ test("终局归因 - 系统阻断四因与放行四类、人工路径、派生�
 		const h7 = engine.startCall(makeInput());
 		h7!.noteRuleDecision({ decision: "allow", matchedRule: "Bash(git status)", matchedLayer: "session" });
 		h7!.finishAllowed();
+
+		const h7b = engine.startCall(makeInput());
+		h7b!.noteBuiltinApproval("read_policy");
+		h7b!.finishAllowed();
 
 		const h8 = engine.startCall(makeInput());
 		h8!.noteDialogShown();
@@ -299,6 +348,13 @@ test("终局归因 - 系统阻断四因与放行四类、人工路径、派生�
 		assert.equal(outcomeOf(records, h3!.callId).denialReason, "headless_cap");
 		assert.equal(outcomeOf(records, h3!.callId).derived.shortCircuit, "rule_ask");
 		assert.equal(outcomeOf(records, h4!.callId).denialReason, "readonly_sandbox");
+		const dontAskOutcome = outcomeOf(records, h4b!.callId);
+		assert.equal(dontAskOutcome.outcome, "SYSTEM_AUTO_DENIED");
+		assert.equal(dontAskOutcome.decisionMaker, "system");
+		assert.equal(dontAskOutcome.denialReason, "dont_ask_not_approved");
+		const pathFailOutcome = outcomeOf(records, h4c!.callId);
+		assert.equal(pathFailOutcome.denialReason, "path_resolution_failed");
+		assert.equal(pathFailOutcome.decisionMaker, "system");
 
 		const o5 = outcomeOf(records, h5!.callId);
 		assert.equal(o5.outcome, "CLASSIFIER_ALLOWED");
@@ -313,6 +369,11 @@ test("终局归因 - 系统阻断四因与放行四类、人工路径、派生�
 		const o7 = outcomeOf(records, h7!.callId);
 		assert.equal(o7.outcome, "RULE_ALLOWED");
 		assert.equal(o7.derived.shortCircuit, "rule_allow");
+
+		const o7b = outcomeOf(records, h7b!.callId);
+		assert.equal(o7b.outcome, "RULE_ALLOWED");
+		assert.equal(o7b.decisionMaker, "rule");
+		assert.equal(o7b.builtinRuleId, "read_policy");
 
 		const o8 = outcomeOf(records, h8!.callId);
 		assert.equal(o8.outcome, "SYSTEM_ALLOWED");

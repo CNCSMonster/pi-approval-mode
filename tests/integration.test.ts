@@ -107,7 +107,8 @@ test("端到端集成 - 连续拒绝熔断器感知与无头模式阻断", () =>
 	ld.recordDenial("bash", { command: "rm -rf /var" });
 
 	const check = ld.checkBeforeExecution("bash", { command: "ls" });
-	assert.equal(check.isLoop, true);
-	assert.equal(check.loopType, "consecutive_denials");
-	assert.ok(check.warningMessage?.includes("已连续被拒绝 3 次"));
+	assert.equal(check.isLoop, false);
+	const retry = ld.checkBeforeExecution("bash", { command: "rm -rf /var" });
+	assert.equal(retry.loopType, "consecutive_denials");
+	assert.ok(retry.warningMessage?.includes("已连续被拒绝 3 次"));
 });

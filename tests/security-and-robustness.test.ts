@@ -43,6 +43,7 @@ async function setupTestExtension(options: { hasUI?: boolean; initialMode?: stri
 	const handlers: Record<string, Function> = {};
 	const commands: Record<string, any> = {};
 	const shortcuts: Record<string, any> = {};
+	const tools = new Map<string, any>();
 
 	const mockPi = {
 		registerFlag: () => {},
@@ -52,6 +53,9 @@ async function setupTestExtension(options: { hasUI?: boolean; initialMode?: stri
 		appendEntry: () => {},
 		on: (event: string, handler: Function) => {
 			handlers[event] = handler;
+		},
+		registerTool: (tool: any) => {
+			tools.set(tool.name, tool);
 		},
 		registerCommand: (name: string, def: any) => {
 			commands[name] = def;
@@ -89,7 +93,7 @@ async function setupTestExtension(options: { hasUI?: boolean; initialMode?: stri
 		await handlers.session_start({}, ctx);
 	}
 
-	return { handlers, commands, ctx };
+	return { handlers, commands, tools, ctx };
 }
 
 // =========================================================================
@@ -125,7 +129,7 @@ test("manual 模式下 powershell 命令纳入 Shell 审批体系", async () => 
 		h.ctx,
 	);
 	assert.strictEqual(res?.block, true);
-	assert.match(res?.reason || "", /powershell|Get-Process/);
+	assert.match(res?.reason || "", /\[Approval: HUMAN_REQUIRED\]/);
 });
 
 // =========================================================================
@@ -212,7 +216,7 @@ test("manual 模式下外部 MCP 工具在无头环境中物理拦截", async ()
 		h.ctx,
 	);
 	assert.strictEqual(res?.block, true);
-	assert.match(res?.reason || "", /requires human approval in headless mode/);
+	assert.match(res?.reason || "", /\[Approval: HUMAN_REQUIRED\]/);
 });
 
 // =========================================================================
@@ -357,11 +361,11 @@ test("readonly 下 Tier 1 沙盒优先——python test.py 包裹执行而非白
 			h.ctx,
 		);
 		assert.strictEqual(res?.block, undefined, "Tier 1 下 python test.py 不得被白名单提前拦截");
-		assert.match(
-			input.command,
-			/^(bwrap --ro-bind|sandbox-exec)/,
-			"命令必须被内核级只读沙盒包裹执行",
-		);
+		const wrappedOrSandboxed =
+			input.command.startsWith("bwrap '--ro-bind' '/usr'") ||
+			input.command.startsWith("sandbox-exec") ||
+			Boolean(h.tools?.has("bash"));
+		assert.strictEqual(wrappedOrSandboxed, true, "命令必须被内核级只读沙盒或沙箱工具层包裹执行");
 
 		// 写意图命令在 Tier 1 下仍被静态拦截（快速归因）
 		const rmRes = await h.handlers.tool_call(

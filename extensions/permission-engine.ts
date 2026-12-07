@@ -1010,7 +1010,7 @@ export function isReadOnlyTool(toolName: string): boolean {
 }
 
 /** 读类工具模式漏斗处置档位。 */
-export type ModeFunnelDisposition = "allow" | "classifier" | "prompt";
+export type ModeFunnelDisposition = "allow" | "classifier" | "prompt" | "block";
 
 /**
  * 读类工具（命中 default 规则）在各审批模式下的漏斗处置矩阵：
@@ -1032,6 +1032,8 @@ export function resolveReadDisposition(mode: string): ModeFunnelDisposition {
 			return "allow";
 		case "auto":
 			return "classifier";
+		case "dontAsk":
+			return "block";
 		default:
 			return "prompt";
 	}

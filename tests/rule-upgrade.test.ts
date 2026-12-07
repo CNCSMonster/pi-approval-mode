@@ -170,7 +170,7 @@ test("处置矩阵 - 非交互拒绝路径的消息契约（auto 读被 classifi
 	const autoMsg = DENIAL_MESSAGES.autoReadBlocked("exfiltrates secrets", "/etc/passwd");
 	assert.ok(autoMsg.includes("[Auto Mode] Read blocked by the safety classifier"));
 	assert.ok(autoMsg.includes("/etc/passwd"));
-	assert.ok(autoMsg.includes("Do not bypass"));
+	assert.match(autoMsg, /do not retry unchanged or bypass/i);
 
 	// auto-edit / default：非无 UI → 拒绝并要求人工
 	assert.ok(DENIAL_MESSAGES.autoEditReadHeadless("secrets.json").includes("no interactive UI"));

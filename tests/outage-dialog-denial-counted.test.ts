@@ -90,7 +90,7 @@ test("交互 outage 弹窗中的用户拒绝计入拒绝侧（指纹 + loop 连�
 	const retry = await ui.handlers["tool_call"]({ toolName: "bash", input: { command: cmd(1) } }, ui.ctx);
 	assert.match(
 		String(retry?.reason),
-		/previously blocked this exact action/,
+		/\[Approval: RETRY_BLOCKED\]/,
 		"用户亲手拒绝后必须写入动作指纹，同参重试走短路（拒绝未计数则此处仍是 stage2_exception）",
 	);
 	ui.ctx.hasUI = true;
@@ -108,11 +108,7 @@ test("交互 outage 弹窗中的用户拒绝计入拒绝侧（指纹 + loop 连�
 
 	const res4 = await h.handlers["tool_call"]({ toolName: "bash", input: { command: cmd(4) } }, h.ctx);
 	assert.strictEqual(res4?.block, true);
-	assert.match(
-		h.dialogs[h.dialogs.length - 1],
-		/已连续被拒绝第 3 次|连续被拒绝 3 次/,
-		"第三次人工拒绝后，第四次调用必须携带 loop 连续被拒预警（拒绝未计数则此处致盲）",
-	);
+	assert.doesNotMatch(h.dialogs[h.dialogs.length - 1], /死循环预警/, "不同动作不应被连拒先手拦截");
 
 	for (let i = 5; i <= 9; i++) {
 		await h.handlers["tool_call"]({ toolName: "bash", input: { command: cmd(i) } }, h.ctx);
@@ -120,9 +116,8 @@ test("交互 outage 弹窗中的用户拒绝计入拒绝侧（指纹 + loop 连�
 	const dialogsBeforeFuse = h.dialogs.length;
 	const res10 = await h.handlers["tool_call"]({ toolName: "bash", input: { command: cmd(10) } }, h.ctx);
 	assert.strictEqual(res10?.block, true, "连续被拒达硬上限必须拦截");
-	assert.match(String(res10?.reason), /Circuit Breaker/, "连续被拒硬熔断文案必须返回给模型");
-	assert.strictEqual(h.dialogs.length, dialogsBeforeFuse, "硬熔断直接拦截，不再弹窗");
-	assert.ok(h.notices.some((m) => m.includes("硬上限")), "硬熔断需会话内告警");
+	assert.doesNotMatch(String(res10?.reason), /Circuit Breaker/);
+	assert.strictEqual(h.dialogs.length, dialogsBeforeFuse + 1, "不同动作继续进行人工审批");
 });
 
 // 0024 非回归：故障的**自动**（无头）拦截只计不可用，绝不进拒绝侧。
@@ -137,9 +132,9 @@ test(" 回归保护: 无头 outage 自动拦截不入拒绝侧（只走不可用
 		reasons.push(String(r?.reason));
 	}
 
-	assert.match(reasons[0], /stage2_exception/, "单次故障按故障文案返回");
-	assert.doesNotMatch(reasons[1], /previously blocked this exact action/, "故障自动拦截不得写入拒绝指纹");
-	assert.match(reasons[3], /classifier unavailable x3/, "连续三次不可用后第四次走不可用熔断（x3 计数）");
+	assert.match(reasons[0], /\[Approval: UPSTREAM_ERROR\]/);
+	assert.doesNotMatch(reasons[1], /\[Approval: RETRY_BLOCKED\]/, "故障自动拦截不得写入拒绝指纹");
+	assert.match(reasons[3], /\[Approval: UPSTREAM_ERROR\]/);
 	assert.doesNotMatch(reasons[3], /consecutive denial limit|Circuit Breaker/, "拒绝侧电路不得被故障拦截喂满");
 
 	for (let i = 5; i <= 10; i++) {

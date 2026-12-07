@@ -13,6 +13,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
+import { scrubText } from "./scrub.ts";
 
 // 内存保留最近日志行（方便测试断言与瞬态排查）
 const RECENT_LOGS_LIMIT = 100;
@@ -53,10 +54,22 @@ function formatErrorDetail(err: unknown): string {
 /**
  * 追加写入日志行
  */
+/**
+ * 所有日志输出统一走采集同源脱敏管道：消息正文与异常堆栈均不得把凭据原文带入磁盘或控制台。
+ * 超大输入先由 scrubText 按字节安全截断，并显式打标，避免静默丢失取证边界。
+ */
+function scrubForLog(input: string): string {
+	if (!input) return "";
+	const result = scrubText(input);
+	return result.truncated ? `${result.text} [SCRUB_TRUNCATED]` : result.text;
+}
+
 function appendToLogFile(level: "INFO" | "WARN" | "ERROR" | "DEBUG", message: string, err?: unknown): void {
 	const timestamp = new Date().toISOString();
 	const errStr = formatErrorDetail(err);
-	const entry = `[${timestamp}] [${level}] ${message}${errStr}`;
+	const safeMessage = scrubForLog(message);
+	const safeErrStr = scrubForLog(errStr);
+	const entry = `[${timestamp}] [${level}] ${safeMessage}${safeErrStr}`;
 
 	// 记录到内存环形缓冲区
 	recentLogs.push(entry);

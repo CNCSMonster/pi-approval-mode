@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert";
-import { mkdtempSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import approvalModeExtension from "../extensions/approval-mode.ts";
@@ -17,6 +17,7 @@ interface Harness {
 	shortcuts: Record<string, any>;
 	activeToolsCalls: number;
 	setActiveToolsCalls: number;
+	tools: Map<string, any>;
 	dialogs: string[];
 	notices: string[];
 	ctx: any;
@@ -26,10 +27,13 @@ interface Harness {
 async function setup(opts: {
 	hasUI?: boolean;
 	initialMode?: string;
+	cwd?: string;
+	approve?: boolean;
 }): Promise<Harness> {
 	const handlers: Record<string, any> = {};
 	const commands: Record<string, any> = {};
 	const shortcuts: Record<string, any> = {};
+	const tools = new Map<string, any>();
 	let activeToolsCalls = 0;
 	let setActiveToolsCalls = 0;
 	let currentTools = ["read", "bash", "edit", "write"];
@@ -41,6 +45,9 @@ async function setup(opts: {
 		},
 		registerShortcut: (key: string, def: any) => {
 			shortcuts[key] = def;
+		},
+		registerTool: (tool: any) => {
+			tools.set(tool.name, tool);
 		},
 		getActiveTools: () => {
 			activeToolsCalls++;
@@ -64,15 +71,20 @@ async function setup(opts: {
 
 	const ctx = {
 		hasUI: opts.hasUI !== false,
-		cwd: process.cwd(),
+		cwd: opts.cwd ?? process.cwd(),
+		isProjectTrusted: () => Boolean(opts.cwd),
 		sessionManager: {
 			getEntries: () => [],
 		},
 		ui: {
+			select: async () => {
+				dialogs.push("dialog");
+				return opts.approve ? "1" : null;
+			},
 			theme: { fg: (_c: string, t: string) => t },
 			custom: async (_component: any) => {
 				dialogs.push("dialog");
-				return "deny";
+				return opts.approve ? "allow_once" : "deny";
 			},
 			notify: (msg: string, _type: string) => {
 				notices.push(msg);
@@ -95,6 +107,7 @@ async function setup(opts: {
 		handlers,
 		commands,
 		shortcuts,
+		tools,
 		get activeToolsCalls() {
 			return activeToolsCalls;
 		},
@@ -107,6 +120,46 @@ async function setup(opts: {
 		currentTools,
 	};
 }
+
+test("readonly safety checks apply before configured allow and ask rules", async () => {
+	resetBwrapCacheForTesting(true);
+	try {
+	for (const decision of ["allow", "ask"]) {
+		const cwd = mkdtempSync(join(tmpdir(), "pi-readonly-rules-"));
+		mkdirSync(join(cwd, ".pi"));
+		writeFileSync(join(cwd, ".pi", "settings.json"), "{}");
+		writeFileSync(join(cwd, ".pi", "approval-rules.json"), JSON.stringify({
+			[decision]: ["Edit(*)", "Bash(*)", "Read(*)"],
+		}));
+
+		const h = await setup({ initialMode: "readonly", cwd, approve: true });
+		const call = (toolName: string, input: Record<string, string>) =>
+			h.handlers.tool_call({ toolName, input }, h.ctx);
+		assert.strictEqual((await call("edit", { path: join(cwd, "notes.txt") }))?.block, true);
+		assert.strictEqual((await call("write", { path: join(cwd, "notes.txt") }))?.block, true);
+		assert.strictEqual((await call("bash", { command: "touch notes.txt" }))?.block, true);
+		assert.strictEqual(h.dialogs.length, 0, "blocked writes must not be offered for approval");
+
+		const input = { command: "git status" };
+		assert.strictEqual(await call("bash", input), undefined);
+		assert.strictEqual(
+			/^(bwrap|sandbox-exec) /.test(input.command) || h.tools.has("bash"),
+			true,
+			"safe readonly bash must be wrapped or sandboxed",
+		);
+		assert.strictEqual(await call("read", { path: join(cwd, "notes.txt") }), undefined);
+		assert.strictEqual(h.dialogs.length, decision === "ask" ? 2 : 0);
+
+		const headless = await setup({ initialMode: "readonly", cwd, hasUI: false, approve: true });
+		const read = await headless.handlers.tool_call({ toolName: "read", input: { path: join(cwd, "notes.txt") } }, headless.ctx);
+		assert.strictEqual(Boolean(read?.block), decision === "ask");
+		const write = await headless.handlers.tool_call({ toolName: "write", input: { path: join(cwd, "notes.txt") } }, headless.ctx);
+		assert.strictEqual(write?.block, true);
+	}
+	} finally {
+		resetBwrapCacheForTesting(undefined);
+	}
+});
 
 test("模式切换与别名兼容 (/readonly, /plan, Ctrl+Alt+P)", async () => {
 	const h = await setup({ hasUI: true, initialMode: "manual" });
@@ -202,14 +255,17 @@ test("只读模式下 bash 危险命令被拦截，安全命令经沙盒包装�
 	assert.strictEqual(rmRes?.block, true, "rm 命令必须被静态拦截");
 	assert.match(rmRes.reason, /blocked by read-only policy/);
 
-	// 2. 安全探查命令经 bwrap 包装后放行
+	// 2. 安全探查命令：若本机沙箱已接管 bash，则由沙箱层直接以 readOnly + A1 白名单执行（不二次套娃改写 command）；
+	//    若沙箱层处于 danger-full-access，则由 wrapReadOnlyBashCommand 按 A1 白名单包装。
 	const inputSafe = { command: "git status" };
 	const gitRes = await h.handlers.tool_call(
 		{ toolCallId: "call_git", toolName: "bash", input: inputSafe },
 		h.ctx,
 	);
 	assert.strictEqual(gitRes?.block, undefined, "安全只读命令必须放行");
-	assert.match(inputSafe.command, /^bwrap --ro-bind/, "输入命令必须被内核级沙盒包装");
+	const wrappedOrSandboxed =
+		inputSafe.command.startsWith("bwrap '--ro-bind' '/usr'") || Boolean(h.tools?.has("bash"));
+	assert.strictEqual(wrappedOrSandboxed, true, "安全只读命令必须受 A1 只读沙箱约束");
 
 	resetBwrapCacheForTesting(undefined);
 });
@@ -239,5 +295,21 @@ test("正向系统附注提醒注入且不污染历史 (context / before_agent_s
 	if (h.handlers.before_agent_start) {
 		await h.handlers.before_agent_start(startEvent, h.ctx);
 		assert.ok(startEvent.systemPromptOptions.guidelines.some((g: string) => g.includes("Read-Only")));
+	}
+});
+
+test("只读 Shell 无可用沙箱时失败关闭，不回退严格白名单", async () => {
+	resetBwrapCacheForTesting(false);
+	try {
+		const h = await setup({ hasUI: true, initialMode: "readonly" });
+		const result = await h.handlers.tool_call(
+			{ toolCallId: "call_nosandbox", toolName: "bash", input: { command: "git status" } },
+			h.ctx,
+		);
+		assert.equal(result?.block, true);
+		assert.match(String(result?.reason), /no usable sandbox|fails closed/);
+		assert.equal(h.dialogs.length, 0, "无沙箱时不得改走人审");
+	} finally {
+		resetBwrapCacheForTesting(undefined);
 	}
 });

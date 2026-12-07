@@ -14,12 +14,12 @@ import type { CaptureDatasetConfig } from "./approval-capture.ts";
 // 审批模式词汇表与旧名别名（v0.3.0: default → manual）
 // ==========================================
 
-export type ApprovalMode = "manual" | "auto-edit" | "auto" | "yolo" | "readonly" | "plan";
+export type ApprovalMode = "manual" | "auto-edit" | "auto" | "yolo" | "readonly" | "dontAsk" | "plan";
 
-export const ALL_MODES: ApprovalMode[] = ["manual", "auto-edit", "auto", "yolo", "readonly"];
+export const ALL_MODES: ApprovalMode[] = ["manual", "auto-edit", "auto", "yolo", "readonly", "dontAsk"];
 
 /** 旧模式名别名：兼容既有配置、CLI 参数与历史会话状态（plan 归一化为 readonly，default 归一化为 manual）。 */
-const MODE_ALIAS: Record<string, ApprovalMode> = { default: "manual", plan: "readonly" };
+const MODE_ALIAS: Record<string, ApprovalMode> = { default: "manual", plan: "readonly", dontask: "dontAsk" };
 
 /** 规范化模式字符串：接受旧别名，返回合法模式或 undefined（非法值交由内置默认回退）。 */
 export function normalizeMode(value: unknown): ApprovalMode | undefined {
@@ -59,6 +59,68 @@ export function isThinkingLevel(value: unknown): value is ThinkingLevel {
 	return typeof value === "string" && (EXTENDED_THINKING_LEVELS as readonly string[]).includes(value);
 }
 
+// ==========================================
+// 审批弹窗应答超时 (Approval Ack Timeout)
+// 单位：秒；0 = 一直阻塞。会话级启动参数可覆盖配置文件。
+// ==========================================
+
+export const APPROVAL_ACK_TIMEOUT_DEFAULT_SECONDS = 0;
+export const APPROVAL_ACK_TIMEOUT_MAX_SECONDS = 86400;
+
+export interface ApprovalAckTimeoutResolution {
+	seconds: number;
+	violated: boolean;
+	reason?: string;
+}
+
+export function resolveApprovalAckTimeout(raw: unknown): ApprovalAckTimeoutResolution {
+	if (typeof raw === "undefined") {
+		return { seconds: APPROVAL_ACK_TIMEOUT_DEFAULT_SECONDS, violated: false };
+	}
+	if (typeof raw !== "number" || !Number.isInteger(raw) || raw < 0 || raw > APPROVAL_ACK_TIMEOUT_MAX_SECONDS) {
+		return {
+			seconds: APPROVAL_ACK_TIMEOUT_DEFAULT_SECONDS,
+			violated: true,
+			reason: `approvalAckTimeout 收到 ${typeof raw === "number" ? String(raw) : JSON.stringify(raw)}（须为 0–${APPROVAL_ACK_TIMEOUT_MAX_SECONDS} 的整数秒，0 = 一直阻塞）`,
+		};
+	}
+	return { seconds: raw, violated: false };
+}
+
+export interface ApprovalAckFlagResolution {
+	seconds?: number;
+	violated: boolean;
+	reason?: string;
+}
+
+export function resolveApprovalAckFlag(raw: unknown): ApprovalAckFlagResolution {
+	if (raw === undefined || raw === null || raw === "") {
+		return { violated: false };
+	}
+	if (raw === "never") {
+		return { seconds: 0, violated: false };
+	}
+	if (typeof raw !== "string" || !/^\d+$/.test(raw)) {
+		return { violated: true, reason: `--approval-ack-timeout 收到 ${JSON.stringify(raw)}（须为正整数秒或 never）` };
+	}
+	const seconds = Number(raw);
+	if (!Number.isInteger(seconds) || seconds < 0 || seconds > APPROVAL_ACK_TIMEOUT_MAX_SECONDS) {
+		return { violated: true, reason: `--approval-ack-timeout 收到 ${raw}（须为 0–${APPROVAL_ACK_TIMEOUT_MAX_SECONDS} 的整数秒或 never）` };
+	}
+	return { seconds, violated: false };
+}
+
+export interface SandboxConfigFile {
+	enabled?: boolean; // 兼容旧配置：true = workspace-write，false = danger-full-access
+	mode?: "read-only" | "workspace-write" | "danger-full-access";
+	onUnavailable?: "degrade" | "block";
+	presets?: string[]; // 常用工具链缓存预设（node/python/rust/go/java/playwright/deno/bun）
+	writableRoots?: string[]; // 额外可写根；工作目录始终可写
+	readableRoots?: string[]; // 额外只读根（长期放行的绝对路径，不覆盖敏感遮蔽）
+	network?: boolean; // true = 共享宿主网络；默认 false
+	envAllow?: string[]; // 额外透传的环境变量名或前缀通配（如 "MY_*"）
+}
+
 export interface ApprovalConfigFile {
 	classifierModel?: string; // 审批分类器模型，例如 "llm-proxy-openai-chat/gemini-3.8-flash-high-lp"
 	classifierStage1Model?: string; // 审批分类器 Stage 1 (快筛) 模型
@@ -68,9 +130,12 @@ export interface ApprovalConfigFile {
 	defaultMode?: ApprovalMode; // 默认启动模式，例如 "auto" 或 "manual"（旧值 "default" 自动映射为 manual）
 	classifierTimeoutMs?: number; // Stage 1 快筛超时毫秒数 (默认 1500ms)
 	classifierStage2TimeoutMs?: number; // Stage 2 复核超时毫秒数 (缺省 = Stage 1 × 2)
+	approvalAckTimeout?: number; // 审批弹窗无人应答超时（秒；0 = 一直阻塞，会话启动参数可覆盖）
+	approvalRecordEnabled?: boolean; // 是否保存最小审批记录（默认 true；显式 false 关闭留痕）
+	sandbox?: SandboxConfigFile; // 本机隔离执行后端（默认请求 workspace-write）
 	loopDetection?: LoopDetectionConfig; // 死循环与连续失败统计熔断阈值用户偏好配置
 	denialLimits?: Partial<DenialLimits>; // 无头拦截与连续失败阈值 (对齐 Qwen Code)
-	headlessAbortOnDenialCap?: boolean; // 达到累计拦截上限时是否附带 terminate: true 终止无头任务
+	headlessAbortOnDenialCap?: boolean; // 已废弃，仅用于迁移提示
 	captureDataset?: CaptureDatasetConfig; // 业务场景数据采集（单向开启：全局/env 可开，项目级只能收紧）
 	comment?: string;
 }
@@ -79,6 +144,7 @@ export interface LoadApprovalConfigResult {
 	config: ApprovalConfigFile;
 	projectConfigFound: boolean;
 	projectConfigBlocked: boolean;
+	deprecatedDenialCapKeys: string[];
 }
 
 /**
@@ -99,12 +165,20 @@ export function loadApprovalConfig(
 	let config: ApprovalConfigFile = {};
 	let projectConfigFound = false;
 	let projectConfigBlocked = false;
+	const deprecatedDenialCapKeys = new Set<string>();
+	function inspectDeprecated(data: any): void {
+		if (data && typeof data === "object") {
+			if (Object.hasOwn(data, "headlessAbortOnDenialCap")) deprecatedDenialCapKeys.add("headlessAbortOnDenialCap");
+			if (data.denialLimits && typeof data.denialLimits === "object" && Object.hasOwn(data.denialLimits, "maxTotalDenials")) deprecatedDenialCapKeys.add("denialLimits.maxTotalDenials");
+		}
+	}
 
 	// 1. 全局配置
 	const globalConfigPath = join(agentDir, "approval-config.json");
 	if (existsSync(globalConfigPath)) {
 		try {
 			const data = JSON.parse(readFileSync(globalConfigPath, "utf-8"));
+			inspectDeprecated(data);
 			config = { ...config, ...data };
 		} catch {
 			// ignore
@@ -118,6 +192,7 @@ export function loadApprovalConfig(
 		if (isTrusted) {
 			try {
 				const data = JSON.parse(readFileSync(projectConfigPath, "utf-8"));
+				inspectDeprecated(data);
 				config = { ...config, ...data };
 			} catch {
 				// ignore
@@ -127,7 +202,7 @@ export function loadApprovalConfig(
 		}
 	}
 
-	return { config, projectConfigFound, projectConfigBlocked };
+	return { config, projectConfigFound, projectConfigBlocked, deprecatedDenialCapKeys: [...deprecatedDenialCapKeys] };
 }
 
 // ==========================================

@@ -39,8 +39,10 @@ test("LoopDetector - 连续被拒熔断 (Consecutive Denials)", () => {
 
 	// 第 3 次被拒
 	detector.recordDenial("edit", { path: "secret.txt" });
-	// 第 4 次准备发起任何调用，立即熔断
+	// 不同调用仍进入正常权限仲裁；重复受阻调用触发连续拒绝保护。
 	res = detector.checkBeforeExecution("bash", { command: "ls" });
+	assert.equal(res.isLoop, false);
+	res = detector.checkBeforeExecution("edit", { path: "secret.txt" });
 	assert.equal(res.isLoop, true);
 	assert.equal(res.loopType, "consecutive_denials");
 	assert.equal(res.streak, 3);
@@ -143,15 +145,16 @@ test("LoopDetector - 默认配置下连拒由 consecutive_denials / identical_ca
 	const res = sameSig.checkBeforeExecution("bash", { command: "rm -rf /" });
 	assert.equal(res.loopType, "identical_call_loop");
 
-	// 变换签名的连拒：停滞计数不累计，由 consecutive_denials 在第 3 次先手
+	// 变换签名的连拒不拦截无关新动作，重复最后受阻动作仍受保护。
 	const altSig = new LoopDetector();
 	altSig.recordDenial("bash", { command: "a" });
 	altSig.recordDenial("bash", { command: "b" });
 	altSig.recordDenial("bash", { command: "c" });
 	const altRes = altSig.checkBeforeExecution("edit", { path: "d" });
-	assert.equal(altRes.isLoop, true);
-	assert.equal(altRes.loopType, "consecutive_denials");
-	assert.equal(altRes.streak, 3);
+	assert.equal(altRes.isLoop, false);
+	const retry = altSig.checkBeforeExecution("bash", { command: "c" });
+	assert.equal(retry.loopType, "consecutive_denials");
+	assert.equal(retry.streak, 3);
 });
 
 test("LoopDetector - 成功即清零，重复成功不算停滞（满足可达性条件：identical>stagnation 且 denial>stagnation）", () => {
@@ -227,4 +230,3 @@ test("LoopDetector - 预警文案随次数升级与硬上限熔断 ", () => {
 	assert.ok(res6.warningMessage?.includes("死循环硬上限触发"));
 	assert.ok(res6.warningMessage?.includes("强制自动熔断"));
 });
-

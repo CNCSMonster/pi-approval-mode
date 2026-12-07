@@ -1,6 +1,6 @@
 {
   "name": "pi-approval-mode",
-  "version": "0.15.0",
+  "version": "0.16.0",
   "description": "Multi-tiered tool execution approval, permission memory, and two-stage LLM safety classifier for Pi Coding Agent",
   "keywords": [
     "pi-package",
@@ -17,8 +17,8 @@
   "scripts": {
     "test": "node scripts/check-coverage.js",
     "test:unit": "node --test --experimental-strip-types tests/*.ts",
-    "lint": "npx oxlint --deny-warnings",
-    "check": "npm run lint && npm test",
+    "lint": "oxlint --deny-warnings",
+    "check": "pnpm run lint && pnpm test",
     "dataset:delete": "node --experimental-strip-types scripts/capture-dataset.ts delete",
     "dataset:export": "node --experimental-strip-types scripts/capture-dataset.ts export"
   },
@@ -30,7 +30,8 @@
   "peerDependencies": {
     "@earendil-works/pi-ai": "*",
     "@earendil-works/pi-coding-agent": "*",
-    "@earendil-works/pi-tui": "*"
+    "@earendil-works/pi-tui": "*",
+    "typebox": "*"
   },
   "repository": {
     "type": "git",

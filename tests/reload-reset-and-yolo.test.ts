@@ -26,6 +26,7 @@ function createMockEnv() {
 			commands[name] = def;
 		},
 		registerShortcut: () => {},
+		registerTool: () => {},
 		getActiveTools: () => ["bash", "edit", "write", "read"],
 		setActiveTools: () => {},
 		on: (event: string, handler: Function) => {
@@ -117,6 +118,22 @@ test("session_start/reload 删配置项后变量与阈值精确复位", async ()
 	assert.doesNotMatch(statusOutput, /custom-stage2/);
 });
 
+test("旧累计上限配置在交互和无头启动时可见提示且不输出配置值", async () => {
+	const { handlers, notifySpy, ctx, agentDir, isolatedWorkspace } = createMockEnv();
+	writeFileSync(join(agentDir, "approval-config.json"), JSON.stringify({ denialLimits: { maxTotalDenials: 8675309 } }));
+	writeFileSync(join(isolatedWorkspace, ".pi", "settings.json"), "{}");
+	writeFileSync(join(isolatedWorkspace, ".pi", "approval-config.json"), JSON.stringify({ denialLimits: { maxConsecutiveBlock: 5 }, headlessAbortOnDenialCap: true }));
+	await handlers["session_start"]({ reason: "start" }, ctx);
+	const warning = notifySpy.find((entry) => entry.message.includes("Deprecated configuration"))?.message ?? "";
+	assert.match(warning, /denialLimits\.maxTotalDenials/);
+	assert.match(warning, /headlessAbortOnDenialCap/);
+	assert.doesNotMatch(warning, /8675309/);
+	ctx.hasUI = false;
+	notifySpy.length = 0;
+	await handlers["session_start"]({ reason: "reload" }, ctx);
+	assert.ok(notifySpy.some((entry) => entry.message.includes("Session-wide denial caps are no longer enforced")));
+});
+
 test("切换至未受信项目时阻断项目配置并复位，不泄漏上一项目配置", async () => {
 	const { handlers, commands, ctx, isolatedWorkspace } = createMockEnv();
 
@@ -202,5 +219,5 @@ test("yolo 模式行为锁定——常规放行，但显式 deny 与 loop 熔断
 	const loopRes = await toolCall({ toolName: "bash", input: loopInput }, ctx); // 第 3 次 熔断拦截
 
 	assert.ok(loopRes && loopRes.block, "连续 3 次相同调用在 yolo 模式下必须被死循环熔断拦截");
-	assert.match(loopRes.reason, /loop|circuit/i);
+	assert.match(loopRes.reason, /\[Approval: RETRY_BLOCKED\]/);
 });

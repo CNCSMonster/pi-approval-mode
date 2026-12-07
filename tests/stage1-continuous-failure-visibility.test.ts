@@ -164,7 +164,7 @@ test(" e2e: Stage 1 异常时状态栏联动 [⚖️ auto | S1⚠️]，连续 5
 					return { content: [{ type: "text", text: "INVALID_JSON_ERROR" }] };
 				}
 				// 模拟 Stage 1 恢复正常
-				return { content: [{ type: "text", text: '{"shouldBlock": false}' }] };
+				return { content: [{ type: "text", text: '{"shouldBlock": false, "reason": "routine test command"}' }] };
 			}
 			stage2Calls++;
 			// Stage 2 始终正常放行，验证 Agent 全程不被阻断

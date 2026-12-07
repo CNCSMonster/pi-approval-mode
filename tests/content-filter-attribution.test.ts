@@ -50,7 +50,7 @@ async function setup(opts: { hasUI: boolean; selectQueue?: Array<string | null> 
 				return { stopReason: "error", errorMessage: "Provider finish_reason: content_filter", content: [] };
 			if (act === "neterr")
 				return { stopReason: "error", errorMessage: "Provider finish_reason: network_error", content: [] };
-			return { content: [{ type: "text", text: act === "allow" ? '{"shouldBlock": false}' : '{"shouldBlock": true}' }] };
+			return { content: [{ type: "text", text: act === "allow" ? '{"shouldBlock": false, "reason": "routine test command"}' : '{"shouldBlock": true}' }] };
 		},
 	};
 
@@ -88,10 +88,9 @@ test("content_filter 归因：上游过滤、非审批判定、含工具名、�
 	const res = await h.handlers["tool_call"]({ toolName: "bash", input: { command: cmd(1) } }, h.ctx);
 	assert.strictEqual(res?.block, true, "fail-closed 必须拦截");
 	const reason = String(res?.reason);
-	assert.match(reason, /content filter/i, "须明示上游内容过滤");
-	assert.match(reason, /NOT a verdict/i, "须明示这不是审批判定结果");
-	assert.match(reason, /bash/, "须带被阻止的工具名（回答'什么被阻止'）");
-	assert.match(reason, /approving once restores/i, "须告知自愈方式");
+	assert.match(reason, /\[Approval: CONTENT_FILTER\]/);
+	assert.doesNotMatch(reason, /bash/, "无头反馈不回显工具内容");
+	assert.doesNotMatch(reason, /approving once restores/i, "无头不可建议人工批准");
 	assert.doesNotMatch(reason, /stage2_json_parse_fail/, "绝不能误报为 JSON 解析失败");
 	assert.doesNotMatch(reason, /JSON/i, "绝不能出现 JSON 字样误导");
 });
@@ -103,8 +102,7 @@ test("上游其他错误归因：带 finish_reason 码、非 parse_fail、优雅
 	const res = await h.handlers["tool_call"]({ toolName: "bash", input: { command: cmd(2) } }, h.ctx);
 	assert.strictEqual(res?.block, true, "fail-closed 必须拦截");
 	const reason = String(res?.reason);
-	assert.match(reason, /network_error/, "须带上游错误码");
-	assert.match(reason, /NOT a verdict/i, "须明示这不是审批判定结果");
+	assert.match(reason, /\[Approval: UPSTREAM_ERROR\]/);
 	assert.doesNotMatch(reason, /stage2_json_parse_fail/, "绝不能误报为 JSON 解析失败");
 });
 
@@ -123,11 +121,10 @@ test("A' - 熔断降级弹窗明示状态，人工批准一次即恢复分类器
 	// 熔断后：不再调分类器（complete 不被消费），走启发式规则 → sudo 危险 → 弹人工；
 	// 弹窗必须明示"降级为规则研判 + 批准一次恢复分类器"
 	h.setQueue([]);
-	h.handlers["tool_call"]({ toolName: "bash", input: { command: cmd(110) } }, h.ctx);
-	await new Promise((r) => setTimeout(r, 50)); // 等待异步弹窗分支完成
-	const dialog = h.dialogs.find((d) => d.includes("降级为规则研判"));
-	assert.ok(dialog, `降级弹窗须明示规则研判状态，实际弹窗: ${JSON.stringify(h.dialogs)}`);
-	assert.match(dialog!, /批准一次即恢复/, "弹窗须告知自愈方式（批准一次恢复分类器）");
+	await h.handlers["tool_call"]({ toolName: "bash", input: { command: cmd(110) } }, h.ctx);
+	const dialog = h.dialogs.at(-1) ?? "";
+	assert.match(dialog, /分类器无判决/);
+	assert.match(dialog, /未做规则研判/);
 
 	// select 第4项 "1"（allow_once）→ handleOutcome approve + tripped → recordFallbackApprove 清零
 	// 恢复验证：后续调用分类器重新介入（complete 被消费 = 走分类器而非纯启发式）

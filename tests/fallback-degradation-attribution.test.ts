@@ -174,7 +174,7 @@ test("outage 弹窗如实标为保守拦截，不得声称已按启发式规则�
 	assert.doesNotMatch(flat, /降级为规则研判/, "outage 路径标签不得误导为规则研判");
 });
 
-test("分类器不可用时的真启发式兜底才允许声明启发式研判", async () => {
+test("分类器无认证时不冒充启发式裁决", async () => {
 	const h = await setupDialogHarness({
 		terminalRows: 40,
 		mode: "auto",
@@ -182,8 +182,8 @@ test("分类器不可用时的真启发式兜底才允许声明启发式研判",
 		input: { command: "rm -rf /tmp/demo-target" },
 	});
 	const text = h.comp.render(80).join("\n");
-	assert.ok(text.includes("已按启发式规则研判"), "真启发式兜底执行过研判，如实声明");
-	assert.ok(text.includes("启发式规则引擎命中") || text.includes("降级处置矩阵"), "拦截原因来自启发式规则引擎");
+	assert.ok(text.includes("分类器无判决"));
+	assert.doesNotMatch(text, /已按启发式规则研判/);
 });
 
 // ============================================================
@@ -204,14 +204,14 @@ test("shell 内建命令判词中性化，不伪装白名单裁决", () => {
 	assert.match(unknown.reason ?? "", /未在只读白名单中/, "非内建未知命令判词维持原语义");
 });
 
-test("降级标注条目单元契约：outage 与启发式两条措辞分离", () => {
+test("无有效判决的降级标注不冒充规则研判", () => {
 	const outageItem = buildClassifierFallbackItem({ stage: "fallback", outage: true });
 	assert.match(outageItem.label, /保守拦截/);
 	assert.match(outageItem.content, /未做规则研判/);
 	assert.doesNotMatch(outageItem.content, /已按启发式规则研判/);
 	const heuristicItem = buildClassifierFallbackItem({ stage: "fallback" });
-	assert.match(heuristicItem.label, /降级为规则研判/);
-	assert.match(heuristicItem.content, /已按启发式规则研判/);
+	assert.match(heuristicItem.label, /保守拦截/);
+	assert.match(heuristicItem.content, /未做规则研判/);
 });
 
 test("降级标注措辞变体同属 P2 降级说明级（防措辞演进挤出首屏）", () => {

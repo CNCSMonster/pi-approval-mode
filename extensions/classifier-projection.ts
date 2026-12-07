@@ -149,6 +149,15 @@ export function projectToolInput(
 			return projectSearchInput(toolName, input, cwd, resolver);
 		case "ls":
 			return projectLsInput(input, cwd, resolver);
+		case "request_access":
+			return {
+				paths: Array.isArray(input.paths)
+					? input.paths.map((p: unknown) => (typeof p === "string" ? resolver(p, cwd) : { path: String(p) }))
+					: [],
+				access: input.access,
+				scope: input.scope,
+				reason: typeof input.reason === "string" ? input.reason : "",
+			};
 		default:
 			// 未知工具 → 最小化投影，安全优先，附带 unknown_tool 标记
 			return { toolName, unknown_tool: true };

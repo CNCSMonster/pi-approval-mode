@@ -135,3 +135,21 @@ test("导出权 - 二次脱敏生效（对未脱敏存量记录重扫同一管�
 		rmSync(home, { recursive: true, force: true });
 	}
 });
+
+test("导出权 - 同一 callId 出现多个终态时拒绝导出", () => {
+	const home = makeHome();
+	try {
+		const dir = captureDirOf(home);
+		writeFixture(dir, "2026-01-01-111-dddddddd.jsonl", [
+			eventA("dup-1", 1000),
+			eventB("dup-1", 1100),
+			{ eventType: "human_outcome_recorded", callId: "dup-1", timestamp: 1200, outcome: "ORPHANED", decisionMaker: "system" },
+		]);
+		assert.throws(
+			() => exportCaptureRecords(dir, { callIds: ["dup-1"] }, join(home, "dup.jsonl")),
+			/多个终态|双终态/,
+		);
+	} finally {
+		rmSync(home, { recursive: true, force: true });
+	}
+});

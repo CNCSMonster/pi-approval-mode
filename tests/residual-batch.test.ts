@@ -52,6 +52,7 @@ async function setupHarness(opts: {
 			commands[name] = def;
 		},
 		registerShortcut: () => {},
+		registerTool: () => {},
 		getActiveTools: () => ["bash", "edit", "write", "read"],
 		setActiveTools: () => {},
 		on: (event: string, handler: Function) => {
@@ -280,7 +281,7 @@ test("Module B - e2e: 降级态下高危指令/敏感读取/未知工具要求�
 	// 熔断后未知工具调用：必须被拦截并要求人工审批（无头直接拦截）
 	const rUnknown = await h.handlers["tool_call"]({ toolName: "unknown_cloud_exec", input: { target: "srv" } }, h.ctx);
 	assert.strictEqual(rUnknown?.block, true, "未知工具在降级态严禁静默放行");
-	assert.match(String(rUnknown?.reason), /分类器不可用|classifier unavailable/);
+	assert.match(String(rUnknown?.reason), /\[Approval: HUMAN_REQUIRED\]/);
 });
 
 // =========================================================================
@@ -397,7 +398,7 @@ test("Module D - e2e: 阻断与用户拒绝触发双通道解耦（User 通道�
 // =========================================================================
 
 // [Baseline Anchor Test] 仅此类测试允许断言生产环境缺省默认常量，防范非预期漂移
-test("Module E - 默认上限为 50，且支持四类重置时机与连续成功额度自愈", async () => {
+test("审批放行保留累计诊断与其他动作的受阻指纹", async () => {
 	const tracker = new DenialTracker();
 	assert.strictEqual(tracker.getLimits().maxTotalDenials, 50, "默认上限必须为 50");
 
@@ -409,7 +410,7 @@ test("Module E - 默认上限为 50，且支持四类重置时机与连续成功
 
 	tracker.recordFallbackApprove();
 	assert.strictEqual(tracker.getStats().consecutiveBlock, 0, "人工批准清除 consecutiveBlock");
-	assert.strictEqual(tracker.getStats().pendingFingerprint, null, "人工批准清除指纹短路缓存");
+	assert.strictEqual(tracker.getStats().pendingFingerprint, "fp_2", "无关批准不清除受阻指纹");
 
 	// --- Timing 3: 自愈机制（连续 3 次放行成功扣减 totalBlock 3 点） ---
 	tracker.resetAll();
@@ -427,26 +428,26 @@ test("Module E - 默认上限为 50，且支持四类重置时机与连续成功
 
 	// 成功第 3 次：满足连续 3 次成功，扣减 3 点，totalBlock 变为 5
 	tracker.recordAllow();
-	assert.strictEqual(tracker.getStats().totalBlock, 5, "连续 3 次成功扣减 3 点 totalBlock");
+	assert.strictEqual(tracker.getStats().totalBlock, 8, "累计诊断不因放行衰减");
 
 	// 再次连续 3 次成功：扣减 3 点，totalBlock 变为 2
 	tracker.recordAllow();
 	tracker.recordAllow();
 	tracker.recordAllow();
-	assert.strictEqual(tracker.getStats().totalBlock, 2);
+	assert.strictEqual(tracker.getStats().totalBlock, 8);
 
 	// 再次连续 3 次成功：Math.max(0, 2 - 3) = 0，不出现负数
 	tracker.recordAllow();
 	tracker.recordAllow();
 	tracker.recordAllow();
-	assert.strictEqual(tracker.getStats().totalBlock, 0);
+	assert.strictEqual(tracker.getStats().totalBlock, 8);
 
 	// 中途被阻断打断自愈连续计数
 	tracker.recordAllow();
 	tracker.recordAllow();
 	tracker.recordBlock("fp_interrupt"); // 打断
 	tracker.recordAllow(); // 重新计第 1 次
-	assert.strictEqual(tracker.getStats().totalBlock, 1);
+	assert.strictEqual(tracker.getStats().totalBlock, 9);
 
 	// --- Timing 1: before_agent_start 重置轮次配额 ---
 	const h = await setupHarness({ hasUI: true, mode: "auto" });
@@ -459,7 +460,7 @@ test("Module E - 默认上限为 50，且支持四类重置时机与连续成功
 	// 验证 tracker 重置
 });
 
-test("Module E - 交互模式触顶绝不杀进程（terminate: false），无头模式仅在配置启用时杀进程", async () => {
+test("旧累计上限不阻止人工审批或终止会话", async () => {
 	// 1. 交互模式：显式注入 MICRO_TEST_LIMITS (maxTotalDenials: 4)，达到上限后持续拒绝但 terminate 绝不为 true
 	const hInteractive = await setupHarness({
 		hasUI: true,
@@ -480,9 +481,8 @@ test("Module E - 交互模式触顶绝不杀进程（terminate: false），无�
 
 	// 第 8 次调用触顶：必须返回 terminate 为 falsy
 	const rCapped = await hInteractive.handlers["tool_call"]({ toolName: "bash", input: { command: "echo capped" } }, hInteractive.ctx);
-	assert.strictEqual(rCapped?.block, true);
+	assert.strictEqual(rCapped, undefined, "第八次由用户批准");
 	assert.notStrictEqual(rCapped?.terminate, true, "交互模式达顶绝不退出进程");
-	assert.match(String(rCapped?.reason), /session denial cap/);
 
 	// 2. 无头模式配置 headlessAbortOnDenialCap: true
 	const trackerHeadlessAbort = new DenialTracker({
@@ -491,7 +491,7 @@ test("Module E - 交互模式触顶绝不杀进程（terminate: false），无�
 	});
 	trackerHeadlessAbort.recordBlock("fp1");
 	trackerHeadlessAbort.recordBlock("fp2");
-	assert.strictEqual(trackerHeadlessAbort.shouldAbortOnCap(), true, "无头且配置 abortOnDenialCap 时允许终止");
+	assert.strictEqual(trackerHeadlessAbort.isTotalCapReached(), false, "旧配置不得触发累计上限");
 
 	// 3. 无头模式默认不终止
 	const trackerHeadlessDefault = new DenialTracker({

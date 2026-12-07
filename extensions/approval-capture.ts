@@ -157,11 +157,11 @@ export type CaptureOutcome =
 
 export type CaptureDecisionMaker = "human" | "classifier" | "heuristic" | "rule" | "system";
 
-export type CaptureDenialReason = "rule_deny" | "loop_circuit" | "headless_cap" | "readonly_sandbox";
+export type CaptureDenialReason = "rule_deny" | "loop_circuit" | "headless_cap" | "readonly_sandbox" | "human_timeout" | "dont_ask_not_approved" | "path_resolution_failed";
 
 export type CaptureRuleLayer = "user" | "project" | "session";
 
-export type CaptureHumanAction = "allow_once" | "allow_session" | "allow_project" | "allow_user" | "block" | "block_and_abort";
+export type CaptureHumanAction = "allow_once" | "allow_session" | "allow_project" | "allow_user" | "block" | "block_and_abort" | "timeout";
 
 export interface CaptureLoopStatus {
 	isLoop: boolean;
@@ -195,6 +195,16 @@ export interface CaptureCallInput {
 		registeredTools: string[];
 		environmentVars: Record<string, string>;
 		denialTrackerStatus: { consecutiveBlocks: number; consecutiveUnavailable: number; totalDenials: number };
+		executionBoundary?: {
+			sandboxed: boolean;
+			backend: "bubblewrap" | "none";
+			mode: string;
+			network: "unshared" | "shared" | "unknown";
+			extraReadableRoots: string[];
+			extraWritableRoots: string[];
+			degradedReason?: string;
+			conflictTools?: string[];
+		};
 	};
 	classifierConfig: {
 		stage1ModelResolved: string;
@@ -217,6 +227,8 @@ export interface CaptureCallHandle {
 	noteLoopResult(result: CaptureLoopStatus): void;
 	noteRuleDecision(note: CaptureRuleDecisionNote): void;
 	noteClassifier(note: CaptureClassifierNote): void;
+	noteBuiltinApproval(builtinRuleId: string): void;
+	noteBlockedReason(category: string): void;
 	noteDialogShown(): void;
 	finishBlocked(): void;
 	finishAllowed(): void;
@@ -249,6 +261,8 @@ interface PendingCall {
 	loop?: CaptureLoopStatus;
 	rule?: CaptureRuleDecisionNote;
 	classifier?: CaptureClassifierNote;
+	builtinRuleId?: string;
+	blockedCategory?: string;
 	finished: boolean;
 	aDropped: boolean;
 }
@@ -258,6 +272,7 @@ interface FinishSpec {
 	decisionMaker: CaptureDecisionMaker;
 	denialReason?: CaptureDenialReason;
 	ruleProvenance?: { scope: CaptureRuleLayer; persistedRuleText?: string };
+	builtinRuleId?: string;
 }
 
 const PATH_TOOLS = new Set([
@@ -417,6 +432,7 @@ export class ApprovalCaptureEngine {
 		const policies = this.buildPolicies(input.policies);
 		return {
 			eventType: "tool_call_captured",
+			schemaVersion: 2,
 			callId: pending.callId,
 			timestamp: pending.startedAt,
 			isoTime: new Date(pending.startedAt).toISOString(),
@@ -556,6 +572,20 @@ export class ApprovalCaptureEngine {
 					/* ignore */
 				}
 			},
+			noteBuiltinApproval: (builtinRuleId) => {
+				try {
+					if (builtinRuleId) pending.builtinRuleId = builtinRuleId;
+				} catch {
+					/* ignore */
+				}
+			},
+			noteBlockedReason: (category) => {
+				try {
+					if (category) pending.blockedCategory = category;
+				} catch {
+					/* ignore */
+				}
+			},
 			noteDialogShown: () => {
 				pending.dialogShown = true;
 			},
@@ -587,6 +617,12 @@ export class ApprovalCaptureEngine {
 			return { outcome: "SYSTEM_AUTO_DENIED", decisionMaker: "system", denialReason: "loop_circuit" };
 		}
 		const mode = pending.input.environment.approvalMode;
+		if (mode === "dontAsk" && pending.blockedCategory === "path_resolution_failed") {
+			return { outcome: "SYSTEM_AUTO_DENIED", decisionMaker: "system", denialReason: "path_resolution_failed" };
+		}
+		if (mode === "dontAsk") {
+			return { outcome: "SYSTEM_AUTO_DENIED", decisionMaker: "system", denialReason: "dont_ask_not_approved" };
+		}
 		if (mode === "readonly" || mode === "plan") {
 			return { outcome: "SYSTEM_AUTO_DENIED", decisionMaker: "system", denialReason: "readonly_sandbox" };
 		}
@@ -615,6 +651,9 @@ export class ApprovalCaptureEngine {
 					? { scope: rule.matchedLayer ?? "session", persistedRuleText: rule.matchedRule }
 					: undefined,
 			};
+		}
+		if (pending.builtinRuleId) {
+			return { outcome: "RULE_ALLOWED", decisionMaker: "rule", builtinRuleId: pending.builtinRuleId };
 		}
 		return { outcome: "SYSTEM_ALLOWED", decisionMaker: "system" };
 	}
@@ -720,6 +759,7 @@ export class ApprovalCaptureEngine {
 		const timestamp = this.now();
 		const record: Record<string, unknown> = {
 			eventType: "human_outcome_recorded",
+			schemaVersion: 2,
 			callId,
 			timestamp,
 			isoTime: new Date(timestamp).toISOString(),
@@ -729,6 +769,7 @@ export class ApprovalCaptureEngine {
 		};
 		if (spec.denialReason) record.denialReason = spec.denialReason;
 		if (spec.ruleProvenance) record.ruleProvenance = { ...spec.ruleProvenance };
+		if (spec.builtinRuleId) record.builtinRuleId = spec.builtinRuleId;
 		if (derived && Object.keys(derived).length > 0) record.derived = derived;
 		return record;
 	}
@@ -1075,6 +1116,7 @@ export function exportCaptureRecords(captureDir: string, selector: CaptureExport
 	};
 	const outLines: string[] = [];
 	const calls = new Set<string>();
+	const terminalCounts = new Map<string, number>();
 	for (const file of listCaptureJsonlFiles(captureDir)) {
 		let content: string;
 		try {
@@ -1090,11 +1132,18 @@ export function exportCaptureRecords(captureDir: string, selector: CaptureExport
 			} catch {
 				continue;
 			}
+			if (record.eventType === "human_outcome_recorded" && typeof record.callId === "string") {
+				terminalCounts.set(record.callId, (terminalCounts.get(record.callId) ?? 0) + 1);
+			}
 			if (!matches(record)) continue;
 			const scrubbed = scrubJsonTree(record).value as Record<string, unknown>;
 			outLines.push(JSON.stringify(scrubbed));
 			if (typeof record.callId === "string") calls.add(record.callId);
 		}
+	}
+	const duplicated = [...terminalCounts.entries()].filter(([, count]) => count > 1).map(([callId]) => callId);
+	if (duplicated.length > 0) {
+		throw new Error(`导出拒绝：同一 callId 存在多个终态记录（双终态）：${duplicated.slice(0, 5).join(", ")}`);
 	}
 	if (outLines.length === 0) {
 		throw new Error("导出范围为空：未匹配到任何记录（请检查 callId / beforeMs 条件）");
@@ -1185,6 +1234,8 @@ function deriveHumanSpec(action: CaptureHumanAction, dslRule: string): FinishSpe
 			return { outcome: "ALLOWED_USER", decisionMaker: "human", ruleProvenance: { scope: "user", persistedRuleText: dslRule } };
 		case "block_and_abort":
 			return { outcome: "REJECTED_AND_ABORT", decisionMaker: "human" };
+		case "timeout":
+			return { outcome: "SYSTEM_AUTO_DENIED", decisionMaker: "system", denialReason: "human_timeout" };
 		case "block":
 		default:
 			return { outcome: "REJECTED", decisionMaker: "human" };

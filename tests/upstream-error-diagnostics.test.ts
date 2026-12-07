@@ -58,7 +58,7 @@ async function setup(opts: { hasUI: boolean }): Promise<Harness> {
 			if (typeof act === "function") {
 				return act();
 			}
-			return act ?? { content: [{ type: "text", text: '{"shouldBlock": false}' }] };
+			return act ?? { content: [{ type: "text", text: '{"shouldBlock": false, "reason": "routine test command"}' }] };
 		},
 	};
 
@@ -101,8 +101,8 @@ test("Stage 2 捕获 403 锁区异常，透传 shortCode 与 UI notify 及控制
 	const res = await h.handlers["tool_call"]({ toolName: "bash", input: { command: dangerousCmd } }, h.ctx);
 	assert.strictEqual(res?.block, true, "fail-closed 阻断");
 	const reason = String(res?.reason);
-	assert.match(reason, /upstream_403\(Region Blocked\)/, "reason 必须透传结构化错误短码");
-	assert.match(reason, /bash/, "包含受影响工具名");
+	assert.match(reason, /\[Approval: UPSTREAM_ERROR\]/);
+	assert.doesNotMatch(reason, /bash|403/, "无头反馈只输出固定类别");
 
 	// 检查排障日志（写入安全文件日志记录器，杜绝直写控制台破坏 TUI）
 	const logs = getRecentLogs();

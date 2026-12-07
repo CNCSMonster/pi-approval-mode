@@ -54,7 +54,7 @@ async function startWithConfig(config: Record<string, unknown>, complete: Comple
 		complete: async () => {
 			if (complete === "throw") throw new Error("model timeout");
 			if (complete === "hang") return new Promise(() => {}); // 永不 resolve → 走超时分支
-			return { content: [{ type: "text", text: '{"shouldBlock": false}' }] };
+			return { content: [{ type: "text", text: '{"shouldBlock": false, "reason": "routine test command"}' }] };
 		},
 	};
 
@@ -110,7 +110,7 @@ test("C1 默认：缺省 effective 1500/3000 且故障 reason 口径不变", asy
 	);
 	const r = await h.handlers["tool_call"]({ toolName: "bash", input: { command: DANGER } }, h.ctx);
 	assert.strictEqual(r?.block, true, "分类器故障应 fail-closed");
-	assert.match(String(r?.reason), /stage2_exception/, "既有故障 reason 口径不得改变");
+	assert.match(String(r?.reason), /\[Approval: UPSTREAM_ERROR\]/);
 });
 
 // ============================================================
@@ -121,7 +121,8 @@ test("C2 stage2 独立生效：真超时 reason 为 stage2_timeout(600ms)", asyn
 	const h = await startWithConfig({ classifierTimeoutMs: 500, classifierStage2TimeoutMs: 600 }, "hang");
 	assert.strictEqual(h.warns.length, 0, "500/600 合法不应告警");
 	const r = await h.handlers["tool_call"]({ toolName: "bash", input: { command: DANGER } }, h.ctx);
-	assert.match(String(r?.reason), /stage2_timeout\(600ms\)/, `stage2 超时应为独立值 600ms，实得: ${r?.reason}`);
+	assert.match(String(r?.reason), /\[Approval: CLASSIFIER_TIMEOUT\]/);
+	assert.ok(getRecentLogs().some((line) => line.includes("Stage 2 超时 (600ms")), "日志须记录实际生效的 Stage 2 超时");
 });
 
 // ============================================================

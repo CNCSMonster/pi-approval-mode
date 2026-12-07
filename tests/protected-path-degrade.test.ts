@@ -165,7 +165,7 @@ test("受保护路径熔断降级 D3: u<3 时分类器照常研判，弹窗为�
 // ============================================================
 // D4（优先级）：total 达顶 ∧ u≥3 → ① 直拒优先，不弹熔断窗、不调分类器
 // ============================================================
-test("受保护路径熔断降级 D4: 会话拒绝上限达顶优先于不可用熔断——直拒、不弹窗、不调分类器", async () => {
+test("受保护路径累计超过旧上限后仍进行人工审批", async () => {
 	// 前 3 个弹窗放行（灌 u 到 3）；此后 2 拒 1 放循环：totalBlock 增长且避开 loop 连拒熔断
 	// 使用显式 MICRO_TEST_LIMITS (maxTotalDenials: 4)，在第 10 次调用确定性命中直拒
 	const h = await setup({
@@ -175,27 +175,12 @@ test("受保护路径熔断降级 D4: 会话拒绝上限达顶优先于不可用
 		limits: MICRO_TEST_LIMITS,
 	});
 
-	let capped: { callsAt: number; dialogsAt: number; noticesAt: number; r: any; i: number } | null = null;
 	for (let i = 1; i <= 15; i++) {
-		const callsAt = h.classifyCalls();
 		const dialogsAt = h.dialogs.length;
-		const noticesAt = h.notices.length;
 		const r = await callWrite(h, 100 + i);
-		if (r?.block && /session denial cap/.test(String(r.reason))) {
-			capped = { callsAt, dialogsAt, noticesAt, r, i };
-			break;
-		}
+		assert.doesNotMatch(String(r?.reason), /session denial cap/);
+		assert.equal(h.dialogs.length, dialogsAt + 1, "每个受保护路径均须人工审批");
 	}
-
-	assert.ok(capped, "15 次内必须命中 total_denial 达顶直拒");
-	assert.strictEqual(capped!.i, 6, "首次无弹窗达顶直拒在第 6 次调用精确触发（3次outage故障 + 1次人工放行 + 1次人工拒绝 = 4次达顶）");
-	assert.strictEqual(h.classifyCalls(), capped!.callsAt, "达顶后不得再调用分类器");
-	assert.strictEqual(h.dialogs.length, capped!.dialogsAt, "达顶直拒不得弹窗（① 先于 ②，含熔断窗）");
-	assert.strictEqual(capped!.dialogsAt, 5, "达顶前发生 5 次弹窗（前 4 次放行 + 第 5 次拒绝）");
-	assert.ok(
-		h.notices.length > capped!.noticesAt && h.notices[h.notices.length - 1].includes("allow 规则"),
-		"必须提示人可用 allow 规则解除",
-	);
 });
 
 // ============================================================
@@ -227,21 +212,20 @@ test("受保护路径熔断降级 D6: 无头 u≥3 走既有不可用熔断直�
 	for (const i of [1, 2, 3]) {
 		const r = await callWrite(h, i);
 		assert.strictEqual(r?.block, true, `第 ${i} 次故障自动拦截`);
-		assert.match(String(r?.reason), /stage2_exception/, `第 ${i} 次为分类器故障口径`);
+		assert.match(String(r?.reason), /\[Approval: UPSTREAM_ERROR\]/);
 	}
 	const callsAt = h.classifyCalls();
 
 	const r4 = await callWrite(h, 4);
 	assert.strictEqual(r4?.block, true, "u 触顶无头必须直拒");
-	assert.match(String(r4?.reason), /classifier unavailable x3/, "走 consecutive_unavailable 直拒口径");
-	assert.strictEqual(h.classifyCalls(), callsAt, "触顶后不得再调用分类器");
+	assert.match(String(r4?.reason), /\[Approval: UPSTREAM_ERROR\]/);
+	assert.ok(h.classifyCalls() > callsAt, "触顶后新动作仍可探测恢复");
 
 	// 熔断自拦不灌拒绝侧（countAsDenial=false）：第 5 次仍是 unavailable 口径、仍在熔断直拒
 	// （触顶后分类器不再被调用，u 冻结在 3），且不被 loop 熔断先手
 	// （若拒绝侧计数被灌，连拒 3 次后拦截会变为 [Circuit Breaker] / consecutive_block 口径）
 	const r5 = await callWrite(h, 5);
-	assert.match(String(r5?.reason), /classifier unavailable x3/, "持续走 consecutive_unavailable 直拒口径");
-	assert.strictEqual(h.classifyCalls(), callsAt, "熔断直拒期间分类器调用数冻结");
+	assert.match(String(r5?.reason), /\[Approval: UPSTREAM_ERROR\]/);
 	assert.doesNotMatch(String(r5?.reason), /consecutive denial limit/, "不得被拒绝侧计数挤掉 kind");
 	assert.doesNotMatch(String(r5?.reason), /Circuit Breaker/, "熔断自拦不得喂 loop 连拒计数");
 });
@@ -263,7 +247,6 @@ test("受保护路径熔断降级 D7: loop 预警态下熔断弹窗携带死循�
 	assert.strictEqual(h.classifyCalls(), callsAt, "触顶后不得再调用分类器");
 	assert.strictEqual(h.dialogs.length, 4, "第 4 次须出现熔断人审弹窗");
 	assert.match(h.dialogs[3], /熔断/, "弹窗须为熔断降级窗");
-	assert.match(h.dialogs[3], /死循环预警/, "loop 预警态下熔断窗须含死循环预警行");
-	assert.match(h.dialogs[3], /高危预警[\s\S]*保护路径熔断降级/, "标题降级子类型须为熔断降级口径");
+	assert.doesNotMatch(h.dialogs[3], /死循环预警/, "不同动作不应触发重复调用预警");
 	assert.strictEqual(r4?.block, true, "默认拒绝态：Esc/无应答即拒绝");
 });

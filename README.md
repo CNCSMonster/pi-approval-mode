@@ -3,13 +3,13 @@
 English | [简体中文](./README.zh-CN.md)
 
 > **Multi-tiered tool execution approval, permission memory, and two-stage LLM safety classifier for [Pi Coding Agent](https://github.com/earendil-works/pi)** — an independent design distilled from studying Claude Code, Codex, Qwen Code, Gemini CLI, and other code agents.  
-> 📖 **Full usage manual:** [User Guide](https://github.com/CNCSMonster/pi-approval-mode/blob/main/docs/user-guide.md).
+> 📖 **Full usage manual:** [User Guide](https://github.com/CNCSMonster/pi-approval-mode/blob/main/docs/user-guide.md). **Implementation status and known gaps:** [Implementation Status](docs/implementation-status.md).
 
 ---
 
 ## 🌟 Highlights
 
-- **5 Approval Modes**: `manual`, `auto-edit`, `auto`, `yolo`, and `plan` — fresh sessions start in **`auto`** (classifier-driven), changeable anytime.
+- **6 Approval Modes**: `manual`, `auto-edit`, `auto`, `yolo`, `readonly` (compat alias `plan`), and `dontAsk` — fresh sessions start in **`auto`** (classifier-driven), changeable anytime.
 - **Four-State Permission Rules (`deny` > `ask` > `default` > `allow`)**:
   - **`deny`**: Hard blocking at runtime without modal prompt; takes precedence over everything.
   - **`ask`**: Enforces interactive confirmation modal, overriding auto-approval modes.
@@ -30,7 +30,7 @@ English | [简体中文](./README.zh-CN.md)
 - **Two-Stage LLM Classifier**:
   - **Stage 1 (Fast)**: quick check with timeout circuit-breaker (default 1500 ms, configurable).
   - **Stage 2 (Review)**: CoT deep review on flagged actions to eliminate false positives.
-  - **Fallback**: Graceful fallback to deterministic heuristic rules if offline or unconfigured.
+  - **Unavailable classifier**: Calls requiring model review go to human approval, or are blocked in headless mode, when no valid verdict is available.
 - **Single-Key Number Shortcuts**: Press `1` ~ `5` to instantly select an action in the approval modal without pressing Enter.
 - **3-Tier Permission Memory**:
   - `1`: Allow once
@@ -43,6 +43,7 @@ English | [简体中文](./README.zh-CN.md)
   - **YOLO Safe Downgrade**: If resumed session or reload was left in YOLO mode, automatically downgrades to safe baseline mode to prevent accidental destruction.
   - **Workflow Preservation**: Safely preserves `plan`, `auto`, `auto-edit`, or `manual`.
 - **Zero Core Changes**: Pure Pi extension packaged according to the official Pi Package specifications.
+- **Configurable Approval Ack Timeout (off by default)**: Configure how long to wait for a human response; a session startup flag overrides the global default; timeout is an operation-scoped conservative block and never auto-approves.
 
 ---
 
@@ -59,6 +60,15 @@ To update anytime:
 pi update
 ```
 
+### 🛠️ Development
+
+Requires Node.js 24+ and `pnpm` 10+.
+
+```bash
+pnpm install --frozen-lockfile
+pnpm check        # lint + unit tests + coverage gates
+```
+
 ---
 
 ## 🛡️ Approval Modes
@@ -68,8 +78,10 @@ pi update
 | **`manual`** | `[🛡️ manual]` | **Human review**. Edits, writes, and shell commands each require explicit approval. Read-only tools are auto-approved. |
 | **`auto-edit`** | `[📝 auto-edit]` | Auto-approves in-workspace file edits; protected paths, out-of-workspace edits, and shell commands require confirmation. |
 | **`auto`** | `[⚖️ auto]` | **Classifier-driven** (the startup default). Rule fast paths + the Layer-1 workspace-edit exemption funnel into a 2-stage LLM classifier (the read-only auto-allow layer is retired — every rule-unmatched shell call, `ls` included, is classified). Safe operations proceed seamlessly; risky operations are reviewed; if Stage 1 is degraded, the badge stays at `[⚖️ auto \| S1⚠️]` while Stage 2 handles reviews. Broad allow rules that would defeat the classifier are temporarily stashed while in this mode. |
-| **`yolo`** | `[⚡ yolo]` | **Autonomous**. All tool calls execute without prompts (Pi core default). |
-| **`plan`** | `[📋 plan]` | **Read-only planning**. Disables `edit` and `write`; limits shell to read-only commands; injects planning instructions. |
+| **`yolo`** | `[⚡ yolo]` | **Autonomous**. Skips approval rules, classifier and prompts; explicit `deny` and loop protection remain. Sandbox limits apply only to tools it took over; without a backend the effective mode is `danger-full-access`. |
+| **`plan`** | `[👁️ readonly]` | **Read-only compatibility alias**. Behavior is identical to `readonly`. |
+| **`readonly`** | `[👁️ readonly]` | **Read-only exploration** (current name; `plan` is the compatibility alias). Host writes and unrecognized non-read tools are blocked; read-only shell passes static checks and applicable sandboxing. |
+| **`dontAsk`** | `[🔒 dontAsk]` | **Pre-authorized execution**. Runs only explicit `allow` or built-in read approvals; `ask`, `default`, and unmatched calls are denied without a classifier call or human dialog. |
 
 > Per-tool, per-mode behavior in detail (including the classifier routing and headless runs): see the [User Guide §2](https://github.com/CNCSMonster/pi-approval-mode/blob/main/docs/user-guide.md#2-approval-modes--tool-behavior).
 
@@ -91,6 +103,7 @@ Configure the approval mode, classifier model, timeout, and loop detection thres
   "defaultMode": "auto",
   "classifierTimeoutMs": 1500,
   "classifierStage2TimeoutMs": 4500,
+  "approvalAckTimeout": 0,
   "loopDetection": {
     "identicalThreshold": 3,
     "denialThreshold": 3,
@@ -98,6 +111,8 @@ Configure the approval mode, classifier model, timeout, and loop detection thres
   }
 }
 ```
+
+`approvalAckTimeout` is in seconds; `0` means block forever (the default). A session can override it with `pi --approval-ack-timeout <seconds|never>`; `never` also means block forever. A timeout blocks only the current call and grants no authorization.
 
 ### 2. Four-State Permission Rules (`approval-rules.json`)
 Pre-configure rules matching Qwen Code DSL (`deny` > `ask` > `default` > `allow`):
@@ -151,7 +166,7 @@ $$\text{Deny} > \text{Ask} > \text{Default} > \text{Allow}$$
    - **Deny First**: If any matched rule is in the Deny pool, the action is **immediately blocked without prompt**.
    - **Ask Second**: If matched in the Ask pool, an interactive confirmation modal is **always enforced** (even in `auto` mode).
    - **Default Third**: If matched in the Default pool, the action **delegates to the active Approval Mode** (LLM classifier in `auto` mode — interactive fallback to manual, headless rejection; manual confirmation otherwise).
-   - **Allow Fourth**: If matched in the Allow pool, the action is **auto-approved**.
+   - **Allow Fourth**: A matching rule approves only within safety boundaries. In `readonly`, neither `allow` nor an approved `ask` can permit writes or bypass shell read-only checks and applicable sandboxing.
    - **Fallback Default**: If no explicit rule matches, delegates to the active Approval Mode; read-family tools additionally pass through the **tool default permission layer** (fast-path inside the workspace, confirmation outside).
 
 > **Crucial Invariant**: **Verdict priority strictly trumps scope tier.** Tiers only determine where rules are persisted and their lifecycle; tiers do not determine precedence. A user-level `deny` will definitively block a project-level or session-level `allow`.
@@ -160,7 +175,7 @@ $$\text{Deny} > \text{Ask} > \text{Default} > \text{Allow}$$
 - **`/reload` Session Rule Preservation & Model Hot-Reload**:
   - Running Pi's `/reload` **preserves in-memory session-level approvals** (temporary authorizations from modals survive the reload) and **hot-reloads the model registry**, so a classifier model written to `models.json` or `approval-config.json` takes effect without restarting Pi. A clear status summary is shown when the reload completes.
 - **YOLO Safe Downgrade (Ghost Privilege Escalation Defense)**:
-  - When reloading (`/reload`) or resuming a session (`pi -c` / `pi -r`), if the resumed session was previously in `yolo` mode, it is **automatically downgraded to the safe baseline mode** (`auto`, or your configured `defaultMode`) with a warning notification.
+  - Reloading (`/reload`) or resuming (`pi -c` / `pi -r`) a previous `yolo` session resets it to `auto` with a warning, regardless of `defaultMode`, unless `--yolo` or `--approval-mode yolo` was explicitly passed for the current launch.
   - This prevents accidental damage from unintended commands executing autonomously after session re-attachment.
   - Other workflow modes (`plan`, `auto`, `auto-edit`) are faithfully preserved.
   - To force YOLO mode across starts, explicitly pass `pi --yolo` (CLI flags hold absolute highest precedence).
@@ -174,7 +189,7 @@ $$\text{Deny} > \text{Ask} > \text{Default} > \text{Allow}$$
 
 ## ⌨️ Shortcuts & Commands
 
-- **`Ctrl+Alt+A`**: Cycle through modes (`manual` ➔ `auto-edit` ➔ `auto` ➔ `yolo` ➔ `plan`).
+- **`Ctrl+Alt+A`**: Cycle through modes (`manual` ➔ `auto-edit` ➔ `auto` ➔ `yolo` ➔ `readonly` ➔ `dontAsk`).
 - **`/approval-mode [mode]`**: Switch approval mode.
 - **`/classifier-model`**: View or configure two-stage classifier models (supports `--stage1`, `--stage2`, `--both`; `clear`, `help`, and full-cycle Tab autocompletion).
 - **`/approval-rules [list|clear]`**: View or clear permission rules.
@@ -187,4 +202,3 @@ MIT License © 2026 CNCSMonster
 
 ---
 ---
-

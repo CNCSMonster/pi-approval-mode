@@ -273,7 +273,7 @@ async function setupTuiApprovalEnv(defaultAction: string = "allow_once"): Promis
 		find: () => null,
 		getAll: () => [ctxModel] as any[],
 		hasConfiguredAuth: () => true,
-		complete: async () => ({ content: [{ type: "text", text: '{"shouldBlock": false}' }] }),
+		complete: async () => ({ content: [{ type: "text", text: '{"shouldBlock": false, "reason": "routine test command"}' }] }),
 	};
 
 	let rendered: any;

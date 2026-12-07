@@ -123,7 +123,7 @@ async function setupTuiManualDialog(): Promise<{
 		find: () => null,
 		getAll: () => [ctxModel] as any[],
 		hasConfiguredAuth: () => true,
-		complete: async () => ({ content: [{ type: "text", text: '{"shouldBlock": false}' }] }),
+		complete: async () => ({ content: [{ type: "text", text: '{"shouldBlock": false, "reason": "routine test command"}' }] }),
 	};
 
 	let rendered: any;

@@ -111,7 +111,7 @@ test("A e2e: 混合流量（outage ×2 → 只读 bash 进分类器故障 → �
 
 	for (const n of [1, 2]) {
 		const r = await h.handlers["tool_call"]({ toolName: "bash", input: { command: cmd(n) } }, h.ctx);
-		assert.match(String(r?.reason), /stage2_exception/, `第 ${n} 次故障拦截返回故障文案`);
+		assert.match(String(r?.reason), /\[Approval: UPSTREAM_ERROR\]/);
 	}
 
 	// 区内只读 bash 在 auto 下一律进分类器（免审已下线）：故障 fail-closed 拦截，同样计入 u
@@ -123,39 +123,35 @@ test("A e2e: 混合流量（outage ×2 → 只读 bash 进分类器故障 → �
 	const r3 = await h.handlers["tool_call"]({ toolName: "bash", input: { command: cmd(3) } }, h.ctx);
 	assert.match(
 		String(r3?.reason),
-		/classifier unavailable x3/,
-		"累计第三次不可用必须触顶熔断（pre-0032：ls 快路径放行不灌 u，此处仍是 stage2_exception）",
+		/\[Approval: UPSTREAM_ERROR\]/,
+		"无头新动作仍尝试分类，失败时保守阻断",
 	);
 	const callsAt = h.classifyCalls();
 
 	const r4 = await h.handlers["tool_call"]({ toolName: "bash", input: { command: cmd(4) } }, h.ctx);
-	assert.match(String(r4?.reason), /classifier unavailable x3/, "触顶后持续走 consecutive_unavailable 直拒口径");
-	assert.strictEqual(h.classifyCalls(), callsAt, "触顶后不得再调用分类器");
+	assert.match(String(r4?.reason), /\[Approval: UPSTREAM_ERROR\]/);
+	assert.ok(h.classifyCalls() > callsAt, "新动作可重新尝试分类器");
 });
 
 // ============================================================
 // B：无头 loop 拦截 reason 为熔断口径 + loop 先手于 tracker consecutive_block 的 e2e 钉住
 // ============================================================
-test("B e2e: 无头真实连拒 3 次 → 第 4 次拦截来自 loop 熔断而非 tracker consecutive_block", async () => {
+test("无头连续拒绝不同动作后新动作仍经过分类器", async () => {
 	const h = await setup({ hasUI: false, complete: "block" });
 
 	// 三次不同参数的真实拒绝（分类器判拦 → blockCall 双灌 loop + tracker）
 	for (const n of [1, 2, 3]) {
 		const r = await h.handlers["tool_call"]({ toolName: "bash", input: { command: cmd(n) } }, h.ctx);
 		assert.strictEqual(r?.block, true, `第 ${n} 次连拒必须拦截`);
-		assert.match(String(r?.reason), /Command blocked by the safety classifier/, `第 ${n} 次为分类器拒绝文案`);
+		assert.match(String(r?.reason), /\[Approval: CLASSIFIER_RISK\]/);
 	}
 
 	// 第 4 次：tracker 的 consecutive_block 已达阈值（b=3），但 loop 在 step -1 先手
 	const r4 = await h.handlers["tool_call"]({ toolName: "bash", input: { command: cmd(4) } }, h.ctx);
 	assert.strictEqual(r4?.block, true, "第 4 次必须被拦截");
 	const reason = String(r4?.reason);
-	assert.match(reason, /\[Circuit Breaker\]/, "第 4 次拦截 reason 必须来自 loop 熔断（先手证据）");
-	assert.match(reason, /consecutive_denials/, "熔断口径须注明连续被拒");
-	assert.match(reason, /Human intervention is required/, "无头死路必须说实话：需人工介入");
-	assert.doesNotMatch(reason, /consecutive denial limit on this action/, "不得是 tracker consecutive_block 文案（被先手）");
-	assert.doesNotMatch(reason, /Command blocked by the safety classifier/, "第 4 次不得再进分类器");
-	assert.doesNotMatch(reason, /转换策略|switch (your )?strategy|continue with unrelated/i, "不得保留'转换策略即可继续'类误导");
+	assert.match(reason, /\[Approval: CLASSIFIER_RISK\]/);
+	assert.doesNotMatch(reason, /\[Circuit Breaker\]/);
 });
 
 // ============================================================
@@ -198,7 +194,7 @@ test("受保护路径 edit 指纹命中同样跳过分类器直接人审", async
 // ============================================================
 // C-1：total_denial 达顶 → 交互侧直接拒绝 + 解除提示（不跑分类器、不弹窗）
 // ============================================================
-test("交互侧会话拒绝上限达顶后直接拒绝并提示 allow 规则解除", async () => {
+test("交互侧累计拒绝超过旧上限后仍正常分类与审批", async () => {
 	// 显式注入 MICRO_TEST_LIMITS (maxTotalDenials: 4)；用"拒绝→放行"交替把 totalBlock 灌到 4（第 1~7 次调用 = 4 拒 + 3 放，
 	// 第 7 次奇数弹窗拒绝恰好凑满 4），同时避开 loop 连拒熔断（allowCall 的 recordSuccess 清零连续被拒计数）
 	const h = await setup({
@@ -215,18 +211,12 @@ test("交互侧会话拒绝上限达顶后直接拒绝并提示 allow 规则解�
 	}
 	assert.strictEqual(h.dialogs.length, 7, "达顶前应每次经分类器+弹窗（第 7 次拒绝恰好凑满 cap 4）");
 	const callsAtCap = h.classifyCalls();
-	const noticesAtCap = h.notices.length;
 
 	// 达顶后（totalBlock=4 ≥ cap 4）：不跑分类器、不弹窗，直接拒绝 + 提示
 	const r = await h.handlers["tool_call"]({ toolName: "bash", input: { command: cmd(8) } }, h.ctx);
-	assert.strictEqual(r?.block, true, "达顶交互侧必须直接拒绝");
-	assert.match(String(r?.reason), /session denial cap/, "block reason 走 total_denial 熔断口径");
-	assert.strictEqual(h.classifyCalls(), callsAtCap, "达顶后不得再调用分类器");
-	assert.strictEqual(h.dialogs.length, 7, "达顶后不得再弹窗");
-	assert.ok(
-		h.notices.length > noticesAtCap && h.notices[h.notices.length - 1].includes("allow 规则"),
-		"必须提示人可用 allow 规则解除",
-	);
+	assert.strictEqual(r, undefined, "第八次由用户批准");
+	assert.ok(h.classifyCalls() > callsAtCap, "旧上限不阻止分类");
+	assert.strictEqual(h.dialogs.length, 8, "旧上限不阻止人工审批");
 });
 
 // ============================================================
@@ -254,5 +244,5 @@ test("switchMode 重置 tracker 可观测——模式切换后旧指纹短路失
 		/previously blocked this exact action/,
 		"模式切换后旧债（指纹/计数）不得带入新模式",
 	);
-	assert.match(String(r2?.reason), /Command blocked by the safety classifier/, "重置后从零开始重新研判");
+	assert.match(String(r2?.reason), /\[Approval: CLASSIFIER_RISK\]/, "重置后从零开始重新研判");
 });

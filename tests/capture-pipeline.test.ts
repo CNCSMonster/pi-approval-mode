@@ -111,7 +111,7 @@ test("采集接线 - 默认关闭：工具调用后零记录零目录（禁用�
 	}
 });
 
-test("采集接线 - 快路径放行：事件 A（物理事实）+ 事件 B（SYSTEM_ALLOWED）端到端落盘", async () => {
+test("采集接线 - 内建读取快路径：事件 A（物理事实）+ 事件 B（RULE_ALLOWED/builtinRuleId）端到端落盘", async () => {
 	const home = mkdtempSync(join(tmpdir(), "pi-capture-allow-"));
 	process.env.HOME = home;
 	try {
@@ -129,13 +129,14 @@ test("采集接线 - 快路径放行：事件 A（物理事实）+ 事件 B（SY
 		assert.ok(eventA && eventB, "两段式事件均应落盘");
 		assert.equal(eventA.rawToolCall.toolName, "read");
 		assert.equal(eventA.environment.cwd, home);
-		assert.equal(eventB.outcome, "SYSTEM_ALLOWED");
-		assert.equal(eventB.decisionMaker, "system");
+		assert.equal(eventB.outcome, "RULE_ALLOWED");
+		assert.equal(eventB.decisionMaker, "rule");
+		assert.equal(eventB.builtinRuleId, "read_policy");
 		assert.equal(eventB.callId, eventA.callId);
 		assert.ok(eventB.seq > eventA.seq, "事件 B 序号在事件 A 之后");
 		assert.ok(eventB.derived.pipelinePath.includes("loop_check"));
 		assert.ok(eventB.derived.pipelinePath.includes("rule_engine"));
-		assert.equal(eventB.derived.shortCircuit, undefined);
+		assert.equal(eventB.derived.shortCircuit, "rule_allow");
 		assert.equal(eventB.derived.derivedSnapshot, undefined, "未进分类器：派生快照为空");
 	} finally {
 		process.env.HOME = SAVED_HOME;

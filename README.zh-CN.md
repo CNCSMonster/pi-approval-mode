@@ -4,13 +4,13 @@
 
 
 > **为 [Pi Coding Agent](https://github.com/earendil-works/pi) 提供多级工具执行审批、权限记忆与两阶段 LLM 安全分类器**——参考各家 code agent（Qwen Code、Claude Code、Codex、Gemini CLI 等）后沉淀的独立设计。  
-> 📖 **完整使用手册：** [用户指南](https://github.com/CNCSMonster/pi-approval-mode/blob/main/docs/user-guide.md)。
+> 📖 **完整使用手册：** [用户指南](https://github.com/CNCSMonster/pi-approval-mode/blob/main/docs/user-guide.md)。**实现状态与已知缺口：** [实现状态](docs/implementation-status.zh-CN.md)。
 
 ---
 
 ## 🌟 核心能力
 
-1. **五大运行模式**：`manual`（人审）、`auto-edit`（免审编辑）、`auto`（智能两阶段分类，**新会话默认**）、`yolo`（全自动）、`plan`（只读规划）。
+1. **六大运行模式**：`manual`（人审）、`auto-edit`（免审编辑）、`auto`（智能两阶段分类，**新会话默认**）、`yolo`（全自动）、`readonly`（只读探查，兼容名 `plan`）、`dontAsk`（预授权执行：仅规则/内建读取批准）。
 2. **四态权限预设 (`deny` > `ask` > `default` > `allow`)**（判定态与 Qwen Code DSL 同源，便于迁移）：
    - `deny`：运行时硬阻断、不弹窗，压倒一切；
    - `ask`：强制人工确认弹窗，压倒一切免审模式；
@@ -28,7 +28,7 @@
    - **使用范围**：守卫 `plan`（其唯一 shell 防线）并为 `auto` 弹窗“静态结构特征”行供料——`auto` 本身不再对只读 shell 免审放行。
 4. **两阶段安全分类器 (Two-Stage Classifier)**：
    - Stage 1 极速初筛（带超时熔断，默认 1500ms、可配置）+ Stage 2 思维链复核消除误报；
-   - 离线/未配置平滑降级至确定性启发式风控规则。
+   - 分类器无有效裁决时，需模型审核的调用转人工审批；无头模式阻断。
 5. **数字键单键直选 TUI**：弹窗中**直接按数字键 1~5 瞬间选择**，无需按回车确认。
 6. **三级权限记忆**：
    - `1`：允许本次执行；
@@ -41,6 +41,7 @@
    - **YOLO 安全降级**：恢复的会话或重载遗留在 YOLO 状态时，自动降级回安全基线，防止误执行破坏性命令；
    - **工作流保持**：`plan`、`auto`、`auto-edit`、`manual` 在恢复/重载后原样保持。
 8. **零核心改动**：按官方 Pi Package 规范打包的纯扩展。
+9. **审批应答超时（默认关闭）**：可配置无人应答时等待多久；会话启动参数可覆盖全局默认值；超时只做操作级保守阻断，绝不自动放行。
 
 ---
 
@@ -56,6 +57,15 @@ pi install git:github.com/CNCSMonster/pi-approval-mode
 pi update
 ```
 
+### 🛠️ 本地开发
+
+需要 Node.js 24+ 与 `pnpm` 10+。
+
+```bash
+pnpm install --frozen-lockfile
+pnpm check        # lint + 单元测试 + 覆盖率门禁
+```
+
 ---
 
 ## 🛡️ 审批模式
@@ -65,8 +75,10 @@ pi update
 | **`manual`** | `[🛡️ manual]` | **人审模式**。编辑、写入与 Shell 命令逐个需人工审批；只读工具自动放行。 |
 | **`auto-edit`** | `[📝 auto-edit]` | 区内文件免审，受保护路径与区外需确认，仅 shell 需审批 |
 | **`auto`** | `[⚖️ auto]` | **分类器驱动（新会话默认）**。规则快路径与 Layer 1 工作区编辑豁免汇入两阶段 LLM 分类器（只读免审层已下线：每条未命中规则的 shell 调用，含 `ls`，均进分类器）：安全操作无感放行，风险操作研判确认；若 Stage 1 快筛离线，徽标常驻显示 `[⚖️ auto \| S1⚠️]` 并由 Stage 2 复核接管。进入该模式时，宽到足以绕过分类器的 allow 规则会被**暂存剥离**（退出恢复）。 |
-| **`yolo`** | `[⚡ yolo]` | **全自动**。所有工具调用免弹窗直接执行（Pi 内核默认）。 |
-| **`plan`** | `[📋 plan]` | **只读规划**。禁用 `edit` 与 `write`；Shell 仅限只读命令；注入规划指令。 |
+| **`yolo`** | `[⚡ yolo]` | **全自动**。跳过审批规则、分类器与弹窗；显式 `deny` 与循环熔断仍生效。沙箱只约束它接管的工具；无后端时实际模式为 `danger-full-access`。 |
+| **`plan`** | `[👁️ readonly]` | **只读兼容别名**。实际行为与 `readonly` 相同。 |
+| **`readonly`** | `[👁️ readonly]` | **只读探查**（`plan` 的现行名称）。宿主写入与未识别的非读工具直接阻断；只读 Shell 经静态检查与适用沙箱。 |
+| **`dontAsk`** | `[🔒 dontAsk]` | **预授权执行**。仅执行显式 `allow` 或内建读取批准；`ask`、`default` 与未匹配操作直接拒绝，不调用分类器、不弹人审。 |
 
 > 各模式 × 各工具的逐格行为（含分类器路由与无头运行）：见[用户指南 §2](https://github.com/CNCSMonster/pi-approval-mode/blob/main/docs/user-guide.md#2-approval-modes--tool-behavior)。
 
@@ -88,6 +100,7 @@ pi update
   "defaultMode": "auto",
   "classifierTimeoutMs": 1500,
   "classifierStage2TimeoutMs": 4500,
+  "approvalAckTimeout": 0,
   "loopDetection": {
     "identicalThreshold": 3,
     "denialThreshold": 3,
@@ -95,6 +108,8 @@ pi update
   }
 }
 ```
+
+`approvalAckTimeout` 单位为秒，`0` 表示一直阻塞（默认）。会话级可用 `pi --approval-ack-timeout <秒数|never>` 覆盖；`never` 等价于一直阻塞。超时只阻断本次调用，不授予任何授权。
 
 ### 2. 四态权限规则 (`approval-rules.json`)
 预置符合 Qwen Code DSL 的规则（`deny` > `ask` > `default` > `allow`）：
@@ -148,7 +163,7 @@ $$\text{Deny} > \text{Ask} > \text{Default} > \text{Allow}$$
    - **Deny 最先（一票否决）**：命中任意层 Deny 规则即刻静默阻断；
    - **Ask 次之（强制交互）**：命中 Ask 规则必弹人工确认（`auto` 模式也不例外）；
    - **Default 再次（交给审批模式）**：命中 Default 规则交由当前审批模式裁决（`auto` 下 LLM 分类器——交互不通过转人工、非无头拒绝；其余模式人工确认）；
-   - **Allow 其四（自动放行）**：命中 Allow 规则自动放行；
+   - **Allow 其四（规则批准）**：规则批准仍受安全边界约束；`readonly` 下，`allow` 和 `ask` 人审批准均不能允许写入或绕过 Shell 只读检查及适用沙箱；
    - **未命中兜底 Default**：未命中显式规则时交由当前审批模式；读类工具额外经过**工具默认权限层**（工作区内快路径、工作区外人工确认）。
 
 > **核心不变量**：**裁决类型（Verdict）优先级严格高于规则层级（Scope）**。层级只决定规则存放在哪里与存活多久，不决定谁能胜出。任何层级的 Deny 绝对压死所有层级的 Allow。
@@ -157,7 +172,7 @@ $$\text{Deny} > \text{Ask} > \text{Default} > \text{Allow}$$
 - **`/reload` 会话规则保留与模型热载**：
   - 在 Pi 内部执行 `/reload` 时，**内存态会话级临时授权被完整保留**（弹窗产生的临时放行不因重载丢失），同时**模型注册表就地热载**——刚写入 `models.json` 或 `approval-config.json` 的分类器模型无需重启即可生效，重载完成后弹出清晰的状态摘要。
 - **YOLO 安全降级（防幽灵提权）**：
-  - 当通过 `/reload` 重载或通过 `pi -c` / `pi -r` 恢复历史会话时，如果遗留在 `yolo`（全自动免审）状态，插件将**强制自动重置为安全基线模式**（`auto` 或配置的 `defaultMode`），并发出警示通知。
+  - `/reload` 重载或通过 `pi -c` / `pi -r` 恢复历史 `yolo` 会话时，不论 `defaultMode` 为何，一律回到 `auto` 并提示；当次启动显式传入 `--yolo` 或 `--approval-mode yolo` 除外。
   - 该设计防止恢复历史会话或重载时，因忘记先前的 YOLO 状态而导致 Agent 在无提示下误执行高危破坏性指令。
   - `plan`、`auto`、`auto-edit` 等工作流模式在重载或恢复时均会无缝保持。
   - 若启动时确需全自动执行，请显式使用命令行参数 `pi --yolo`（CLI 旗标享有绝对最高裁决权）。
@@ -171,7 +186,7 @@ $$\text{Deny} > \text{Ask} > \text{Default} > \text{Allow}$$
 
 ## ⌨️ 快捷键与命令
 
-- **`Ctrl+Alt+A`**：循环切换模式（`manual` ➔ `auto-edit` ➔ `auto` ➔ `yolo` ➔ `plan`）。
+- **`Ctrl+Alt+A`**：循环切换模式（`manual` ➔ `auto-edit` ➔ `auto` ➔ `yolo` ➔ `readonly` ➔ `dontAsk`）。
 - **`/approval-mode [mode]`**：切换审批模式。
 - **`/classifier-model`**：查看或配置两阶段分类器模型（支持 `--stage1`、`--stage2`、`--both`；`clear`、`help` 与全流程 Tab 自动补全）。
 - **`/approval-rules [list|clear]`**：查看或清空权限规则。

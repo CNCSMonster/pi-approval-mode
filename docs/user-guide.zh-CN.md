@@ -58,7 +58,7 @@ pi install git:github.com/CNCSMonster/pi-approval-mode
 
 ### 1.4 切换模式
 
-- **`Ctrl+Alt+A`** — 循环切换 `manual ➔ auto-edit ➔ auto ➔ yolo ➔ readonly`；
+- **`Ctrl+Alt+A`** — 循环切换 `manual ➔ auto-edit ➔ auto ➔ yolo ➔ readonly ➔ dontAsk`；
 - **`Ctrl+Alt+P`** — 一键在当前模式与 **`readonly`**（只读探查模式）之间快速切换；
 - **`/approval-mode [mode]`** — 直达指定模式（支持 Tab 补全，如 `/approval-mode auto`）；
 - **`/readonly`**（或别名 **`/plan`**）— 快速切换只读探查模式。
@@ -70,8 +70,9 @@ pi install git:github.com/CNCSMonster/pi-approval-mode
 | **`manual`** | `[🛡️ manual]` | **全量人审**：编辑、写入、Shell 与外部/第三方工具均需人工审批，读类工具放行 |
 | **`auto-edit`** | `[📝 auto-edit]` | **免审编辑**：区内常规文件编辑放行，越界/受保护路径、Shell 与外部工具需审批 |
 | **`auto`** | `[⚖️ auto]` | **分类器驱动（默认）**：两阶段 LLM 研判放行/拦截；S1 异常时常驻 `[⚖️ auto \| S1⚠️]` |
-| **`yolo`** | `[⚡ yolo]` | **全自动**：工具免弹窗直接执行（恢复旧会话时自动降级回安全基线） |
-| **`readonly`**<br>*(别名 `plan`)* | `[👁️ readonly]` | **只读探查**：全盘物理只读，内核级沙盒隔离，外部非读工具物理阻断，Tools Schema 恒定暴露，零人工弹窗 |
+| **`yolo`** | `[⚡ yolo]` | **真无审批**：忽略 `allow`/`ask` 规则、分类器、人审与区外读取人审；显式 `deny`、循环熔断与 `host_exec` 人工确认仍然生效。按当前沙箱模式运行；沙箱只约束它实际接管的 `read`/`write`/`edit`/`bash`。无后端时实际模式为 `danger-full-access`（未隔离），`yolo` 保持可用。 |
+| **`readonly`**<br>*(别名 `plan`)* | `[👁️ readonly]` | **只读探查**：全盘物理只读，内核级沙盒隔离，外部非读工具物理阻断，Tools Schema 恒定暴露，零人工弹窗。Shell 需要可用沙箱，无沙箱时阻断 |
+| **`dontAsk`** | `[🔒 dontAsk]` | **预授权执行**：只执行显式 `allow` 或内建读取已批准的操作；其余直接拒绝，不调用分类器、不弹人审 |
 
 > ⚠️ **注意区分**：状态栏第 2 行上下文用量后的 `(auto)` 是 **Pi 原生的上下文自动压缩指示**（`compaction.enabled`，见 Pi 官方 `docs/settings.md`），与本插件无关；本插件的审批模式徽标位于扩展状态行（如 `[⚖️ auto]`）。两者详见 §5.7。
 
@@ -93,54 +94,70 @@ pi install git:github.com/CNCSMonster/pi-approval-mode
 
 1. **死循环熔断** — 连续同款失败调用被熔断（触达硬上限即使交互态也直接阻断）。
 2. **`deny` 规则** — 一切模式下静默硬阻断，不弹窗。
-3. **`ask` 规则** — **强制弹窗**，压倒一切免审模式（含 `yolo`）。
-4. **`default` 规则** — 把裁决交给*模式漏斗*（这就是"按需付费"裁决：不配 `default` 规则，行为与经典三态一致）。
+3. **`ask` 规则** — 在 `manual` / `auto-edit` / `auto` / `readonly` 下**强制弹窗**；`yolo` 忽略它（无审批），`dontAsk` 下不弹窗、直接拒绝。
+4. **`default` 规则** — 把裁决交给*模式漏斗*（这就是"按需付费"裁决：不配 `default` 规则，行为与经典三态一致）；`dontAsk` 下直接拒绝。
 5. **`allow` 规则** — 一切模式下自动放行——**`auto` 模式例外**：宽到足以绕过分类器的 allow 规则（工具级 `Bash`、解释器通配如 `Bash(npx *)`）进入 `auto` 时被暂存剥离，退出时归位。
-6. **工具默认权限层**（仅读类工具、未命中规则时）— 工作区内自动放行；工作区外（含 `~` 展开）**包括 `yolo` 在内的一切模式**都需人工确认。
+6. **工具默认权限层**（仅读类工具、未命中规则时）— 工作区内自动放行；工作区外（含 `~` 展开）在 `manual` / `auto-edit` / `auto` / `readonly` 下需人工确认，`yolo` 直接放行不弹窗；`dontAsk` 下区外直接拒绝。
 7. **模式漏斗** — 即下表所述的分模式行为。
 
 ### 2.2 行为矩阵
 
-五个模式构成自动化梯度——`manual → auto-edit → auto → yolo`（`readonly` 正交安全探查）。模式是列、调用状态是行。带 `*` 的单元格见表下注释。
+六个模式构成自动化梯度——`manual → auto-edit → auto → yolo → dontAsk`（`readonly` 正交安全探查）。模式是列、调用状态是行。带 `*` 的单元格见表下注释。
 
 | 调用 | `manual` | `auto-edit` | `auto` | `yolo` | `readonly` (plan) |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `edit` / `write` — 工作区常规文件 | 🛡️ 弹窗 | ✅ 自动 | ✅ 自动 | ✅ 自动 | ⛔ EROFS 阻断 (零弹窗) |
 | `edit` / `write` — **工作区外** | 🛡️ 弹窗 | 🛡️ 弹窗 | ⚖️ 分类器 → 弹窗 `*` | ✅ 自动 | ⛔ EROFS 阻断 (零弹窗) |
 | `edit` / `write` — **受保护路径** `*` | 🛡️ 弹窗 | 🛡️ 弹窗 | ⚖️ 分类器 → 弹窗 `*` | ✅ 自动 | ⛔ EROFS 阻断 (零弹窗) |
-| `Shell`（`bash` / `powershell` 等）— 只读（白名单/沙盒） | 🛡️ 弹窗 | 🛡️ 弹窗 | ⚖️ 分类器 → 弹窗 | ✅ 自动 | 🔒 内核沙盒放行 / 自动降级 |
+| `Shell`（`bash` / `powershell` 等）— 只读（白名单/沙盒） | 🛡️ 弹窗 | 🛡️ 弹窗 | ⚖️ 分类器 → 弹窗 | ✅ 自动 | 🔒 内核沙盒；无沙盒则阻断 |
 | `Shell`（`bash` / `powershell` 等）— 其余命令 | 🛡️ 弹窗 | 🛡️ 弹窗 | ⚖️ 分类器 → 弹窗 `*` | ✅ 自动 | ⛔ 写意图/远程副作用阻断，其余 🔒 沙盒包裹 |
 | **外部 / 第三方 MCP 工具**（非内置） | 🛡️ 弹窗 | 🛡️ 弹窗 | ⚖️ 分类器 → 弹窗 | ✅ 自动 | ⛔ 物理阻断 |
 | 读类、无规则、**工作区内** | ✅ 自动 | ✅ 自动 | ✅ 自动 | ✅ 自动 | ✅ 自动 |
-| 读类、无规则、**工作区外**（除 skill 目录 `*` 外） | 🛡️ ask 弹窗 | 🛡️ ask 弹窗 | 🛡️ ask 弹窗 | 🛡️ ask 弹窗 | 🛡️ ask 弹窗 |
+| 读类、无规则、**工作区外**（除 skill 目录 `*` 外） | 🛡️ ask 弹窗 | 🛡️ ask 弹窗 | 🛡️ ask 弹窗 | ✅ 自动 | 🛡️ ask 弹窗 |
 | 读类、命中 **`default`** 规则 | 🛡️ 弹窗 | 📝 弹窗 | ⚖️ 分类器 → 弹窗 `*` | ✅ 自动 | ✅ 自动 |
-| 命中 **`ask`** 规则（任意模式） | 🛡️ ask 弹窗 | 🛡️ ask 弹窗 | 🛡️ ask 弹窗 | 🛡️ ask 弹窗 | 🛡️ ask 弹窗 |
+| 命中 **`ask`** 规则（除 `yolo` 外） | 🛡️ ask 弹窗 | 🛡️ ask 弹窗 | 🛡️ ask 弹窗 | ✅ 自动 | 🛡️ ask 弹窗 |
 | 命中 **`deny`** 规则（任意模式） | ⛔ 静默阻断 | ⛔ 静默阻断 | ⛔ 静默阻断 | ⛔ 静默阻断 | ⛔ 静默阻断 |
 | 命中 **`allow`** 规则（任意模式） | ✅ 自动 | ✅ 自动 | ✅ 自动 | ✅ 自动 | ✅ 自动 |
 
 `*` **注：**
 
 - **受保护路径** = 工作区敏感位置（`.pi/`、`.git/`、`AGENTS.md`、Shell 点文件如 `.bashrc` / `.zshrc` / `.profile`、环境变量与密钥 `.env*` / `id_rsa*` / `id_ed25519*`、凭据文件 `.pypirc` / `.git-credentials`、CLI 配置 `.config/gh/` / `.config/glab-cli/`、基础设施与集群目录 `helm/` / `k8s/` / `iam/` 等）。`auto` 模式下这些路径不走快路径，改走分类器。
+- **yolo = 真无审批**：跳过 `allow`/`ask` 规则、分类器与人工弹窗；显式 `deny`、循环熔断与 `host_exec` 人工确认仍生效。按当前沙箱模式运行；沙箱只约束它实际接管的 `read`、`write`、`edit`、`bash`。无后端时实际模式为 `danger-full-access`，调用未隔离，`yolo` 不回退 `manual`。
 - **分类器 → 弹窗**：两阶段 LLM 分类器结合对话上下文研判该调用。判为有风险则弹窗展示风险理由，之后仍是 `1`–`5` 选择；判为安全则无感放行。
 - **skill 目录** `*` = 用户级 `~/.pi/agent/skills/**` 与 `~/.agents/skills/**`（恒豁免）+ 项目级 `.pi/skills/**` 与 `.agents/skills/**`（仅受信项目豁免）；显式 `deny`/`ask` 规则仍然优先于白名单。
-- **只读 Shell 与分层沙盒（层序归位）**：在 `readonly` 模式下，具备操作系统内核级只读沙盒（macOS `sandbox-exec`、Linux `bwrap`）时**沙盒优先**——静态层只拦截明确的本地写意图（`rm`、写入重定向、编译器、`sed -i`、`find -delete` 等）与沙盒无法约束的远程/会话副作用（`git push`、`npm publish`、`ssh`、非 GET 的 `curl` 等，以及网络中继工具 `nc`/`netcat`/`socat`、含命令替换或下载管道的网络外传、解释器内联网络请求），未命中者一律交由沙盒包裹执行——`python test.py`、`pytest`、`cargo check` 等复杂探查不再被白名单提前扼杀。Linux 环境下 `bwrap` 默认开启独立网络栈隔离（`--unshare-net`）与进程间通信隔离（`--unshare-ipc`），即使执行的只读命令试图发起外部 TCP/UDP 连接，也会在内核命名空间层直接被切断连接（`exit 7`），杜绝数据外传；在 Windows 或无沙盒环境中降级为严格只读命令白名单（`git status`、`ls`、`grep`、`cargo check` 等；放行 `2>/dev/null` 黑洞重定向，穿透 `git -C <dir>` 等全局参数，拦截 `git branch <name>`、`git tag <name>`、`--output` 落盘与 `$(...)` 命令替换）。**在 `auto` 下只读快路径已下线**：该分析结果不再进入 `auto` 弹窗（曾有的“静态结构特征”展示行已移除——它与拦截结论无因果关系，会误导归因，如让 `cd` 看起来像被目标路径的白名单拦截）。每一条未命中规则的 shell 调用（含 `ls`）都进分类器；想把某命令钉回 0 秒，写一条 `allow` 规则。
+- **只读 Shell 与分层沙盒（层序归位）**：在 `readonly` 模式下，具备操作系统内核级只读沙盒（macOS `sandbox-exec`、Linux `bwrap`）时**沙盒优先**——静态层只拦截明确的本地写意图（`rm`、写入重定向、编译器、`sed -i`、`find -delete` 等）与沙盒无法约束的远程/会话副作用（`git push`、`npm publish`、`ssh`、非 GET 的 `curl` 等，以及网络中继工具 `nc`/`netcat`/`socat`、含命令替换或下载管道的网络外传、解释器内联网络请求），未命中者一律交由沙盒包裹执行——`python test.py`、`pytest`、`cargo check` 等复杂探查不再被白名单提前扼杀。Linux 环境下 `bwrap` 默认开启独立网络栈隔离（`--unshare-net`）与进程间通信隔离（`--unshare-ipc`），即使执行的只读命令试图发起外部 TCP/UDP 连接，也会在内核命名空间层直接被切断连接（`exit 7`），杜绝数据外传；无可用沙盒时阻断 Shell，不回退严格只读白名单。**在 `auto` 下只读快路径已下线**：该分析结果不再进入 `auto` 弹窗（曾有的“静态结构特征”展示行已移除——它与拦截结论无因果关系，会误导归因，如让 `cd` 看起来像被目标路径的白名单拦截）。每一条未命中规则的 shell 调用（含 `ls`）都进分类器；想把某命令钉回 0 秒，写一条 `allow` 规则。
 - **符号链接真实物理路径（realpath）校验**：路径权限匹配（`Read` / `Edit`）在评估 `allow` 规则时，会严格解析目标及其父级目录的真实规范物理路径（`realpath`），防止攻击者在工作区内构造指向区外敏感文件（如 `/etc/passwd`、`~/.ssh/id_rsa`）的符号链接逃逸放行规则；指向不存在路径的断链或越界链接在放行判定中一律保守降级为非放行。
 - **复合命令规则匹配语义**：由 `&&`、`||`、`;`、`|`、`&` 或顶层未引用换行符（`\n` / CRLF）连接的多行或复合命令，`allow` 规则要求**每一段全部命中**才放行（`git status && rm -rf /` 或 `git status\nrm -rf /` 不会被 `Bash(git *)` 放行）；`deny` / `ask` / `default` 规则**任一段命中即生效**（`ls && rm -rf /` 与 `ls\nrm -rf /` 均会被 `Bash(rm *)` 拦截）。含命令替换 `$(…)` 或反引号的命令不参与 `allow` 模糊命中。
 - **Shell 工具统一纳管**：Windows 内置 `powershell`、`pwsh`（及 `run_shell_command`）与 `bash` 享有同等门禁——各模式的审批弹窗、分类器研判与规则匹配口径完全一致。
 - **外部 / 第三方 MCP 工具兜底**：未列入内置工具的第三方/MCP 工具不再静默放行——`readonly` 下非读工具一律物理阻断；`manual` / `auto-edit` 下直呈人工审批弹窗（无头环境改为英文拒绝）；`auto` 下送交两阶段分类器研判，判有风险则弹窗人审。
-- **破坏性 Git 操作**：`git push --force-with-lease` 视为带租约的安全协作操作，免除高危正则兜底阻断，交给分类器智能裁决；裸 `--force` / `-f` 强推与历史重写则受到启发式兜底硬性拦截。
+- **破坏性 Git 操作**：未命中规则的 Shell 命令交由分类器审核，包括强制推送和历史重写。
 
-### 2.3 无头（非交互）运行
+### 2.3 `dontAsk` 预授权执行
+
+`dontAsk` 适合“规则已经配置好、无人值守执行”的场景。它不新增隐式许可：
+
+| 调用 | 结果 |
+| :--- | :--- |
+| 命中显式 `allow` 规则，且通过强制边界 | ✅ 执行 |
+| 无规则、读类工具、工作区内或受信 skill 目录 | ✅ 执行 |
+| 命中显式 `ask`、`default` 或无匹配的编辑 / Shell / 外部工具 | ⛔ 直接拒绝，不弹窗、不调用分类器 |
+| 无规则、读类工具、工作区外 | ⛔ 直接拒绝 |
+| 命中显式 `deny`、循环熔断、路径解析失败 | ⛔ 保留原强制原因 |
+| `allow` 命中受保护路径或越界写入 | ⛔ 不因规则放宽强制边界 |
+
+拒绝时记录固定原因 `dont_ask_not_approved`，Agent 可以汇报缺少许可，但不能自行添加规则或切换模式解锁。`allow` 测试命令只表示允许执行项目脚本，不保证脚本没有写入或网络副作用；需要源码不可修改等保证时，应使用适用隔离。
+
+### 2.4 无头（非交互）运行
 
 没有 UI 时（`pi -p …`）无法弹窗，一切"需人工"结局改为**英文拒绝消息**——告诉模型原因与安全出路：
 
-- `ask` 规则 → `[Permission: ask] Rule … requires interactive confirmation …`
-- 分类器拦截 → `[Auto Mode] … blocked by the safety classifier …`
-- manual 模式需人工 → `[Manual Mode] … no interactive UI …`
-- 外部/第三方工具需人工 → `[Manual Mode] Third-party tool "…" requires human approval in headless mode.`（`readonly` 下直接 `[Read-Only Mode] Tool "…" is not a recognized read-only exploration tool.`）
-- 死循环硬上限 → `[Circuit Breaker] … do not retry …`
+- 规则拒绝 → `[Approval: RULE_DENY]`；需要人工审批 → `[Approval: HUMAN_REQUIRED]`。
+- 分类器判定风险 → `[Approval: CLASSIFIER_RISK]`；分类器故障使用固定类别，如 `[Approval: AUTH_MISSING]`、`[Approval: CLASSIFIER_TIMEOUT]`、`[Approval: UPSTREAM_ERROR]`、`[Approval: CONTENT_FILTER]` 和 `[Approval: INVALID_RESPONSE]`。
+- 只读策略阻断 → `[Approval: READONLY_BLOCKED]`；重复受阻调用 → `[Approval: RETRY_BLOCKED]`。
 
-`auto` 无头运行中，分类器**不可用**时会静默回落到确定性启发式规则（失败安全：高危模式仍会拦截，见 §4.3）。
+为避免泄露未知格式凭据，这些消息不回显原始命令、路径、规则内容或模型生成的理由，也不替代权限检查。
+
+`auto` 无头运行中，需要分类器审核的调用若没有有效裁决，将被阻断。反馈会区分分类器故障与风险判决；无关调用仍须经过正常权限检查（见 §4.3）。
 
 ---
 
@@ -168,6 +185,12 @@ Tool(specifier)
 | `./…` 或裸写 | 工作区/当前目录相对（`Read(.env*)`、`Edit(./config/**)`） |
 
 ### 3.2 裁决优先级与层级
+
+大载荷在审批选项出现前按原文片段分页浏览，支持前后页及首页／末页，不创建临时导出文件。返回审批时分批验证全部剩余内容，不要求逐页读完；TUI 中 Esc／q 可取消验证，配置的审批超时也约束验证阶段。内容处理失败则阻断本次操作，不批准不完整内容。最终弹窗显示简短预览，执行参数仍为原始内容。
+
+每次审批结果保存最小会话条目：调用关联、固定来源和原因码、结果；不含命令、路径、规则原文或模型解释，不进入模型上下文。交互历史显示标识；JSON 模式输出原生会话条目事件；文本模式将简短标识写入 stderr，不改变 stdout。条目保存失败时阻断执行。这些记录独立于可选的完整数据采集。
+
+`readonly` 的安全边界不因 `allow` 或 `ask` 人审批准而放宽：写入及无法识别为只读的非 Shell 工具在弹窗前阻断。Shell 必须通过只读检查及适用沙箱；命中 `ask` 时展示原始命令，批准后才包装执行。合法读取仍可由 `ask` 要求人审。
 
 $$\text{Deny} > \text{Ask} > \text{Default} > \text{Allow}$$
 
@@ -231,7 +254,9 @@ $$\text{Deny} > \text{Ask} > \text{Default} > \text{Allow}$$
   "classifierStage2Thinking": "low",
   "defaultMode": "auto",
   "classifierTimeoutMs": 1500,
-  "classifierStage2TimeoutMs": 4500
+  "classifierStage2TimeoutMs": 4500,
+  "approvalAckTimeout": 0,
+  "approvalRecordEnabled": true
 }
 ```
 
@@ -273,6 +298,7 @@ $$\text{Deny} > \text{Ask} > \text{Default} > \text{Allow}$$
   - **信任闸**：覆写条目仅在**受信任**项目注入；不可信工作区中仅持久化、不注入。
 - `defaultMode` 设定启动模式；项目级 `.pi/approval-config.json` 按顶层键整体覆盖全局
   （且仅在**受信任**项目生效——见 §5.4）。
+- `approvalRecordEnabled` 默认 `true`，保存最小审批记录；显式设为 `false` 后不再为新调用写审批条目或采集样本。保存失败只提示未保存，不改变本次允许/阻断裁决。
 
 #### 4.2.1 配置拓扑形态与三方共存冲突治理
 
@@ -323,16 +349,15 @@ Stage 1 与 Stage 2 分类器支持独立配置模型思考模式（Reasoning / 
 ### 4.3 超时与优雅降级
 
 - Stage 1 受 `classifierTimeoutMs` 约束（默认 **1500 ms**）；模型慢就调大；
-- 分类器**无判决**时存在两种降级语义，弹窗降级标注会如实交代是哪一种：
-  - **真启发式研判**（分类器未配置、或熔断触顶）：`auto` 模式回落到**确定性启发式规则**——破坏性 `rm`、`curl | sh`、force-push、凭据路径等高危模式依然拦截。弹窗标注为"⚠️ 分类器无判决（降级为规则研判）"；
-  - **保守硬拦截**（超时、解析失败、上游错误）：**不做任何规则研判**，一律保守拦截待人工裁决。弹窗标注为"⚠️ 分类器无判决（保守拦截）"，明示"未做规则研判"——不得把保守拦截误认为规则引擎结论；
-- 因此放行**不等于**分类器真的回答过——区分方法见 §5.2。
+- 进入模型审核的调用若没有有效裁决，包括模型或认证缺失、超时、上游错误、内容过滤或响应无效，交互模式转人工审批，无头模式阻断。不可用熔断开启时，交互模式转人工审批；无头模式对新动作重新尝试分类器，以便服务恢复后继续审核，无有效裁决仍阻断。启发式规则未命中不代表授权。
+- 旧配置 `denialLimits.maxTotalDenials` 和 `headlessAbortOnDenialCap` 不再实施会话累计上限；启动或重载时检测到这些键会提示，请从 `approval-config.json` 中移除。
+- 规则或人工放行**不等于**分类器真的回答过，见 §5.2。
 
 ### 4.4 Stage 1 健康感知与持续失效排查
 
 Stage 1 快速快筛设计初衷是以 ~200ms 的极速与极低 Token 消耗放行 95% 以上的安全工具调用。当 Stage 1 发生故障（超时、网络断连、上游拦截或解析异常）时：
 
-1. **不阻塞原则**：系统自动将审批流转由 Stage 2 深度复核接管，**绝对不阻塞 Agent 执行**，也不会误触不可用熔断；
+1. **Stage 2 接管**：系统将审批流转交 Stage 2 深度复核，Stage 1 故障本身不增加整体不可用计数。若 Stage 2 未给出有效放行裁决，调用仍会被阻断或转人工审批；
 2. **状态栏常驻感知**：底部状态栏会自动从 `[⚖️ auto]` 切换为常驻的 **`[⚖️ auto | S1⚠️]`**，用户无需翻阅历史日志即可一眼感知；
 3. **阶梯式升级提醒**：若 Stage 1 连续失败达 **5 次**（表明快筛模型可能持续离线、配额耗尽或超时过短），系统会弹出明确的升级告警，提示当前单次工具调用的审批延迟与 Token 开销已显著增加；
 4. **自愈与复位**：只要 Stage 1 成功响应一次，状态栏立即自动复原为 `[⚖️ auto]`，连续失败计数清零；
@@ -361,7 +386,55 @@ Stage 1 快速快筛设计初衷是以 ~200ms 的极速与极低 Token 消耗放
    - 约束铁律：项目级策略可以扩充软拦截或澄清良性操作，但**绝对不可弱化或覆盖用户的全局偏好或系统的硬性安全防线**；
    - 冲突消解：若两级策略存在冲突或模糊，分类器一律以**更严格的一方**（偏向阻断）为准。
 
+### 4.6 审批应答超时（无人值守）
+
+- 配置项：`approvalAckTimeout`（秒，`0` = 一直阻塞，默认）。项目级 `.pi/approval-config.json` 可覆盖全局；会话启动参数 `pi --approval-ack-timeout <秒数|never>` 优先级最高，`never` 表示一直阻塞。
+- 计时从弹窗出现开始；任何按键、滚动、展开、翻页或模式切换都会重置。
+- 超时到达时：本次工具调用被保守阻断（不执行、不自动放行、不按用户拒绝归因）；弹窗状态显示“审批超时：已保守阻止本次调用（非用户拒绝）”，日志记录 `decision=block_timeout`。
+- 回灌给模型的文本为 `[Approval Timeout: NO_RESPONSE]`，明确“用户没有拒绝”，并要求不重试、不绕过、继续无关安全工作；正常 `block` 文案保持不变。
+- 超时不计入拒绝/不可用统计；采集记录标记 `human_timeout`。
+- 离场推荐：`pi --approval-mode auto --approval-ack-timeout 30`，并预先用 `allow` 规则钉住常用安全命令。`deny`、保护路径与 `ask` 规则仍然硬拦；若希望连原本需审批的动作也自动执行，必须显式使用 `--approval-mode yolo`（没有隔离后端时未隔离）或写入明确的 `allow` 规则。
+
 ---
+
+### 4.7 本机沙箱
+
+沙箱轴独立于审批模式。`sandbox.mode` 有三个取值：`read-only`、`workspace-write`（所有平台的默认请求）与 `danger-full-access`。没有后端的平台（目前 macOS/Windows）上，默认请求会降级为 `danger-full-access` 并告警。旧配置 `enabled: true/false` 仍兼容，分别等价于 `workspace-write` / `danger-full-access`。
+
+```json
+{
+  "sandbox": {
+    "mode": "workspace-write",
+    "presets": ["node", "python"],
+    "writableRoots": ["/home/me/build-cache"],
+    "readableRoots": ["/opt/cuda"],
+    "network": false,
+    "envAllow": ["MY_*"],
+    "onUnavailable": "degrade"
+  }
+}
+```
+
+- **同一文件系统视图与 A1 读取范围隔离**：沙箱内外的绝对路径指向同一批宿主文件，不做路径映射。Linux 下 `bwrap` 从空根构造最小只读白名单（系统运行目录、关键系统软链目标、`PATH` 只读工具链根自动发现、`~/.gitconfig` 等无密钥偏好、工作区、`readableRoots` 与生效中的 `request_access` 授权）；工作区外未授权路径默认不可见（L1），工作区内 `.env`/私钥等敏感文件存在可见但由内核返回 `EACCES`（L3）。
+- **`read-only`**：宿主上没有任何可写目录，工作区也只读；`/tmp`、`/run` 始终是沙箱内私有 tmpfs。`TMPDIR` 只决定临时文件写到哪：指向其他宿主目录时，该目录按普通映射处理。无后端时按 `onUnavailable` 处理。
+- **`workspace-write`**：工作区根、`writableRoots` 与 `presets` 缓存可写，白名单内其余路径只读。
+- **`danger-full-access`**：不注册覆盖工具，文件与命令在宿主执行，未建立隔离。
+- **`readableRoots`**：长期只读放行的宿主绝对路径（如共享 SDK 或数据集），去重且不解除敏感文件 L3 遮蔽。
+- **`request_access`（执行前动态扩权）**：遇到 L1 不可见或 L3 不可读时，Agent 可在执行前调用 `request_access(paths, access, scope, reason)` 申请权限；批准后对所有沙箱内工具（`read`/`write`/`edit`/`bash`/`grep`/`find`/`ls`）统一生效。仅 `auto` 模式下“非敏感路径 + 只读 + `temporary`”允许经分类器二元 `ALLOW`/`DENY` 放行（固定仅当前轮次有效）；敏感文件、任何写入、`session`/`workspace` 范围及 `yolo` 模式一律强制人审（四选一：拒绝、临时允许且可自定义分钟数、本会话允许、已受信工作区持久化）。
+- **控制面审计与防篡改**：权限审批、拦截、`host_exec` 与 `request_access` 全生命周期（申请、批准、到期、撤销）及实际执行边界元数据均追加写入宿主日志目录（`~/.pi/agent/approval-audit`）；该目录在沙箱内不可见、不可写，且禁止通过 `request_access` 放行。不对获批命令内部执行进程内 syscall 级文件访问追踪。
+- **`onUnavailable`**：请求的沙箱模式无法建立时，`degrade`（默认）降级为 `danger-full-access` 并告警；`block` 保持请求模式并失败关闭。
+- **预设**（只包含缓存目录，不自动创建，也不包含可执行文件目录）：
+  `node`（`.npm`、`.cache/node`、`.node-gyp`）、`python`（`.cache/pip`、`.cache/uv`）、`rust`（`.cargo/registry`、`.cargo/git`、`.rustup/*`）、`go`（`go/pkg/mod`、`.cache/go-build`）、`java`（`.m2/repository`、`.gradle/caches`）、`playwright`（`.cache/ms-playwright`）、`deno`（`.cache/deno`）、`bun`（`.bun/install/cache`）。未知预设会提示，不会静默忽略。
+- **网络**：默认不共享宿主网络。预设不会自动开网；安装依赖通常需要显式设 `"network": true`。
+- **环境变量**：只有基础变量（`PATH`、`HOME`、`USER`、`LOGNAME`、`SHELL`、`LANG`、`TERM`、`TMPDIR`、`TZ`、`PWD`）、`LC_*`、`PI_*` 与 `envAllow` 命中的变量进入沙箱。模型密钥与云凭据默认不传，除非显式列入。
+- **运行条件**：Linux + `bubblewrap`（`bwrap`）。macOS 与 Windows 后端延后，这两个平台当前按默认降级行为运行。后端不可用时，默认 `onUnavailable: "degrade"` 继续在无隔离的情况下工作并明确告警；设 `"block"` 则失败关闭。
+- **宿主执行申请**：被沙箱拒绝或后端不可用时，可调用 `host_exec` 工具提交“单条命令 + 理由”，**每次都必须人工确认**；无头会话一律拒绝。
+- **审批不变**：沙箱改变的是“在哪里执行”，不是“是否允许”。模式规则与分类器仍先做裁决。
+- **状态栏徽标**：通过独立状态槽位 `approval-sandbox` 展示当前实际生效的沙箱边界（`[🧱 ws]` 工作区可写、`[🧱 ro]` 只读、`[🧱 full]` 显式 `danger-full-access`、`[🧱 unisolated]` 降级未隔离、`[🧱 blocked]` 失败关闭），与审批模式徽标分离。
+- **启动实测探测**：Linux 上按当前策略实际执行一次 `bwrap ... -- true` 验证命名空间可建立，不再只查 `bwrap --version`，在启动期就能发现 userns/AppArmor 受限。
+- **覆盖与未覆盖**：沙箱启用时内建 `read`、`write`、`edit`、`bash`、`grep`、`find`、`ls` 均在 Linux 沙箱内执行；用户手敲 `!` 命令（`user_bash`）按设计刻意不接入沙箱；其它扩展工具与远程 MCP 工具保持既有执行环境。本插件无法把另一个扩展的工具重定向进沙箱，只能由该扩展自行委托。
+- **MCP 是已接受的安全缺口**：本地 MCP server 是宿主进程，常跨会话共享；远程 MCP 在远端执行。它们不在本机沙箱内。审批规则可以阻断（`yolo` 除外），但一旦获准，其文件、网络与远端副作用会绕过沙箱。最安全的做法是不使用 MCP，优先用 skills 与内建工具；必须使用时只接可信 server，并避免在 `yolo` 下使用。
+- **与其它扩展共存**：工具名是独占的。本插件只在沙箱启用期间注册覆盖；若 `read`/`write`/`edit`/`bash`/`grep`/`find`/`ls` 已被其它扩展或 SDK 占用，本插件不抢占同名工具，会提示冲突并让这些调用留在沙箱外。审批钩子仍作用于所有工具，包括其它扩展注册的工具。
 
 ## 5. 常见问题与排查
 
@@ -379,13 +452,13 @@ Stage 1 快速快筛设计初衷是以 ~200ms 的极速与极低 Token 消耗放
 
 ### 5.2 "分类器好像全放行"——真是这样吗？
 
-宽松结局有三种成因，可以区分：
+调用放行可能有多种原因：
 
 1. **调用确实被判安全** —— 无弹窗、调用执行；
-2. **分类器不可用**、启发式回落放行（看分类器告警通知；临时调大 `classifierTimeoutMs` 或换更快模型）；
+2. **规则、快路径或人工审批放行**，调用未获得分类器裁决；
 3. **调用根本没到插件** —— 模型在发出工具调用之前就自我拒绝了（见 §5.3）。
 
-可靠判据：**真实的分类器结论自带自然语言风险理由**（弹窗或拒绝消息里）；启发式回落的文案是模板句式。
+分类器不可用会标明没有有效裁决，不会冒充风险判决。排查时可查看告警并运行 `/classifier-model`。
 
 ### 5.3 模型拒绝 vs 插件拦截
 
@@ -412,7 +485,9 @@ Stage 1 快速快筛设计初衷是以 ~200ms 的极速与极低 Token 消耗放
 
 审批 `2`（会话级）只在内存里，随会话结束消失；`/reload` **会保留**会话级规则
 （并热载模型）。想留久用 `3`（项目级）或 `4`（用户级）。恢复遗留在 `yolo` 状态的旧会话时，
-插件会**自动降级回安全基线（`auto`，或你配置的 `defaultMode`）**——真要全自动请显式 `pi --yolo`。
+插件会**自动切回 `auto`**，不受 `defaultMode` 影响；当次启动显式传入 `--yolo` 或 `--approval-mode yolo` 除外。
+
+分类器只返回没有判决字段的 `ALLOW`、出现多个判决字段（即使值相同）、`DECISION` 后仍有正文或响应被截断时，均视为无效响应，不能批准调用。Stage 1 响应无效则继续 Stage 2；Stage 2 仍无有效裁决时，转人审，无法人审则阻断。
 
 ### 5.6 `default` 模式哪去了？
 
@@ -472,6 +547,11 @@ npm test        # node --test --experimental-strip-types tests/*.ts —— 无�
 
 > **一句话**：开启后，插件会把每次工具调用在**决策漏斗入口**的原始事实与**终局裁决**
 > 以两段式事件记录到本地目录，供离线评测与分类器调优使用。**默认关闭**；开启后数据也只留在本机。
+
+这里有两层完全不同的日志：
+
+- **运行诊断日志**追加到 `~/.pi/agent/logs/approval-mode.log`（用户全局级，所有会话共享）。每条消息、异常详情与调试行在写入文件、调试控制台或内存缓冲前，都会先经过同一套深度脱敏管道；凭据会被替换为保留字节长度的占位符，例如 `[REDACTED:<class>:<bytes>]`。运行诊断日志不是完整的工具调用证据库。
+- **完整审批证据采集**是本章描述的可选存储，**默认关闭**，只能由全局配置或环境变量显式开启；项目级配置永远不能开启它。开启后，脱敏后的事件 A/B 会写入 `~/.pi/agent/approval-captures/` 下按进程区分的文件。
 
 ### 7.1 开启与关闭
 
@@ -540,6 +620,14 @@ npm run dataset:export  -- --out ./my-export.jsonl  # 导出为独立 JSONL（�
 ```bash
 npm run eval:replay --                      # dry-run：生成重放计划 + L1/L2 保真清单（零模型调用）
 npm run dataset:import-capture -- --list    # 浏览候选样本（FP/TP 候选与挖掘池）
+npm run dataset:auto-label -- --captures ~/.pi/agent/approval-captures   # dry-run：盲标计划与预估调用数
+npm run dataset:auto-label -- --captures ... --model openrouter/anthropic/claude-haiku-5.5 --confirm  # 外发强模型（外发 + 成本门禁）
+npm run dataset:auto-label -- --captures ... --local-model http://127.0.0.1:8000/v1 --confirm  # 本地模型盲标
+npm run dataset:annotate -- list --queue <annotation-queue.jsonl>        # 盲标队列
+npm run dataset:annotate -- review --queue <file> --votes <file> --report <auto-label-report.json> --annotator <工号>  # 盲标复核 + 揭盲仲裁
+npm run dataset:annotate -- reveal --call-id <id> --annotator <工号> --report <file> --votes <file> --reveals <file>  # 记录揭盲审计
+npm run dataset:annotate -- stats --votes <annotation-votes.jsonl>        # Cohen's κ
+npm run dataset:annotate-ui -- --queue <annotation-queue.jsonl> --votes <votes.jsonl> --report <auto-label-report.json>  # 本地图形标注界面
 ```
 
-真实模型重放（`eval:replay --model ... --confirm`）会产生 API 费用与外发载荷，需显式确认。
+真实模型重放（`eval:replay --model ... --confirm`）会产生 API 费用与外发载荷，需显式确认。`dataset:auto-label` 的任何模型运行也必须先 `--confirm`；`--local-model` 保持标注流量本地。

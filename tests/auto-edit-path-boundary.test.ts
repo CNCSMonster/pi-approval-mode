@@ -133,7 +133,7 @@ test("钩子级 auto-edit 边界弹窗、区内免审回归与无头 block", asy
 		const d = await setup(false);
 		const r4 = await d.handlers["tool_call"]({ toolName: "edit", input: { path: join(tmpWs, ".bashrc") } }, d.ctx);
 		assert.strictEqual(r4?.block, true);
-		assert.match(String(r4?.reason), /Protected-path|out-of-workspace/i);
+		assert.match(String(r4?.reason), /\[Approval: HUMAN_REQUIRED\]/);
 
 		// 5) write 分支同边界（验收点位 :1527）
 		const e = await setup(true);

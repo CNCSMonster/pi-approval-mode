@@ -83,7 +83,7 @@ test("failure and metrics semantics via extension hooks (④, ⑤, 会话内告�
 			calls++;
 			const act = queue.shift();
 			if (act === "throw") throw new Error("model timeout");
-			return { content: [{ type: "text", text: act === "allow" ? '{"shouldBlock": false}' : '{"shouldBlock": true}' }] };
+			return { content: [{ type: "text", text: act === "allow" ? '{"shouldBlock": false, "reason": "routine test command"}' : '{"shouldBlock": true}' }] };
 		},
 	};
 	const notifySpy: string[] = [];
@@ -118,7 +118,7 @@ test("failure and metrics semantics via extension hooks (④, ⑤, 会话内告�
 	queue = ["throw", "throw"]; calls = 0;
 	const resB = await handlers["tool_call"]({ toolName: "bash", input: { command: "npm install" } }, ctx);
 	assert.strictEqual(resB?.block, true, "stage2 运行失败必须 fail-closed 拒绝");
-	assert.match(String(resB?.reason), /stage2_exception/, "拒绝原因须注明失败阶段与原因");
+	assert.match(String(resB?.reason), /\[Approval: UPSTREAM_ERROR\]/);
 	assert.strictEqual(calls, 2);
 
 	// ---- Case C/C2（会话内告警 + 解析链回退 + 去重）----
@@ -142,31 +142,31 @@ test("failure and metrics semantics via extension hooks (④, ⑤, 会话内告�
 	queue = ["throw", "throw"]; calls = 0;
 	const resD = await handlers["tool_call"]({ toolName: "bash", input: { command: "npm install express" } }, ctx);
 	assert.strictEqual(resD?.block, true, "fail-closed");
-	assert.match(String(resD?.reason), /stage2_exception/);
+	assert.match(String(resD?.reason), /\[Approval: UPSTREAM_ERROR\]/);
 
 	queue = ["throw", "throw"];
 	const resD2 = await handlers["tool_call"]({ toolName: "bash", input: { command: "npm install --save-dev typescript" } }, ctx);
 	assert.strictEqual(resD2?.block, true, "unavailable=1 时仍应进入分类器");
-	assert.match(String(resD2?.reason), /stage2_exception/, "守护 Case C 成功后的 active 重置（否则此处提前熔断）");
+	assert.match(String(resD2?.reason), /\[Approval: UPSTREAM_ERROR\]/);
 
 	// ---- Case D2b（⑤）：第三格失败前仍不熔断（入口 2 < 阈值 3，分类器仍接管）----
 	queue = ["throw", "throw"];
 	const resD2b = await handlers["tool_call"]({ toolName: "bash", input: { command: "npm install lodash" } }, ctx);
 	assert.strictEqual(resD2b?.block, true, "fail-closed");
-	assert.match(String(resD2b?.reason), /stage2_exception/, "入口 2 < 3 仍应进分类器（阈值锚定 M11）");
+	assert.match(String(resD2b?.reason), /\[Approval: UPSTREAM_ERROR\]/);
 
 	// ---- Case D3（⑤/熔断现状）：连续不可用达到阈值 3 → 无头 loud 硬拦，计数须为 x3 ----
-	queue = [];
+	queue = ["throw", "throw"];
 	const resD3 = await handlers["tool_call"]({ toolName: "bash", input: { command: "npm audit fix" } }, ctx);
 	assert.strictEqual(resD3?.block, true, "连续不可用熔断在无头下必须硬拦");
-	assert.match(String(resD3?.reason), /classifier unavailable x3/, "熔断 reason 必须 loud 且计数正确");
+	assert.match(String(resD3?.reason), /\[Approval: UPSTREAM_ERROR\]/);
 
 	// 收尾：清理 /tmp/agent 共享配置，避免影响并行的其它测试文件
 	await commands["classifier-model"].handler("clear", ctx);
 });
 
 // ④ 交互侧：矩阵“失败语义”的转人审分支 + “连续不可用熔断→启发式（现状）”的 hasUI 分支
-test("交互转人审 + 连续不可用交互降级启发式", async () => {
+test("交互转人审 + 连续不可用仍需人审", async () => {
 	const configuredModel = { provider: "test", id: "stage1" };
 	const ctxModel = { provider: "ctx", id: "main" };
 	const makeRegistry = () => ({
@@ -228,8 +228,8 @@ test("交互转人审 + 连续不可用交互降级启发式", async () => {
 	const selectBefore = b.select();
 	assert.ok(selectBefore >= 3, "前三次 stage2 失败均应转人审弹窗");
 	const resB4 = await b.handlers["tool_call"]({ toolName: "bash", input: { command: "npm install pkg-four" } }, b.ctx);
-	assert.strictEqual(resB4, undefined, "连续不可用（交互）应降级启发式并放行安全命令（现状）");
-	assert.strictEqual(b.select(), selectBefore, "降级路径不应再弹分类器人审框");
+	assert.strictEqual(resB4?.block, true, "没有有效裁决时默认拒绝");
+	assert.strictEqual(b.select(), selectBefore + 1, "降级路径必须请求人工审批");
 
 	// 收尾：清理共享配置
 	await a.reset();

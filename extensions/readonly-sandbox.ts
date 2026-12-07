@@ -16,6 +16,7 @@
 
 import { execSync } from "node:child_process";
 import fs from "node:fs";
+import { buildSandboxArgv, shQuote } from "./sandbox-backend.ts";
 
 // 严格只读命令白名单（用于 Tier 2 降级环境）
 export const STRICT_READONLY_COMMAND_ROOTS = new Set([
@@ -604,6 +605,7 @@ function evaluateSingleCommandReadOnly(subCmd: string): { isSafe: boolean; reaso
 export function wrapReadOnlyBashCommand(
 	rawCommand: string,
 	capability: SandboxCapability,
+	cwd: string = process.cwd(),
 ): WrapCommandResult {
 	const trimmed = rawCommand.trim();
 
@@ -618,10 +620,10 @@ export function wrapReadOnlyBashCommand(
 		};
 	}
 
-	// 2. Tier 1: Linux Bubblewrap
+	// 2. Tier 1: Linux Bubblewrap（统一收口到 A1 读取范围 + 只读挂载）
 	if (capability.tier === "tier1_bwrap") {
-		const escaped = trimmed.replace(/'/g, "'\\''");
-		const wrapped = `bwrap --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp --tmpfs /run --unshare-net --unshare-ipc /bin/sh -c '${escaped}'`;
+		const args = buildSandboxArgv({ cwd, readOnly: true }, ["/bin/sh", "-c", trimmed]);
+		const wrapped = `bwrap ${args.map(shQuote).join(" ")}`;
 		return {
 			command: wrapped,
 			sandboxed: true,

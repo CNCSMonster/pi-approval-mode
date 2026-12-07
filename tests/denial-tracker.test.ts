@@ -31,7 +31,8 @@ test("DenialTracker - 连续拒绝熔断 (consecutive_block)", () => {
 	assert.equal(tracker.checkFallback("fp_other").shouldFallback, false);
 
 	tracker.recordBlock("fp3");
-	const check = tracker.checkFallback("fp_other");
+	assert.equal(tracker.checkFallback("fp_other").shouldFallback, false);
+	const check = tracker.checkFallback("fp3");
 	assert.equal(check.shouldFallback, true);
 	assert.equal(check.kind, "consecutive_block");
 	assert.match(check.reasonText, /Auto mode reached its consecutive denial limit/);
@@ -76,7 +77,7 @@ test("DenialTracker - 默认连续不可用阈值 = 3（设计基线 M11 锚定�
 	assert.match(check.reasonText, /classifier unavailable x3/);
 });
 
-test("DenialTracker - 任务级累计拒绝上限与 terminate: true (total_denial)", () => {
+test("DenialTracker - 累计拒绝不再触发会话上限", () => {
 	const tracker = new DenialTracker({
 		limits: { maxTotalDenials: 5, maxConsecutiveBlock: 10 },
 		abortOnDenialCap: true,
@@ -94,10 +95,8 @@ test("DenialTracker - 任务级累计拒绝上限与 terminate: true (total_deni
 	assert.equal(tracker.getStats().totalBlock, 5);
 
 	const check = tracker.checkFallback("fp_new");
-	assert.equal(check.shouldFallback, true);
-	assert.equal(check.kind, "total_denial");
-	assert.match(check.reasonText, /Auto mode reached its session denial cap \(5\)/);
-	assert.equal(tracker.shouldAbortOnCap(), true);
+	assert.equal(check.shouldFallback, false);
+	assert.equal(check.kind, "none");
 });
 
 test("DenialTracker - 相同动作指纹短路拦截 (pendingManualRetryFingerprint)", () => {
@@ -156,7 +155,7 @@ test("recordAllow 不重置 consecutiveUnavailable；仅 recordClassifierActive/
 	tracker.recordBlock("fp1");
 	tracker.recordAllow();
 	assert.equal(tracker.getStats().consecutiveBlock, 0, "拒绝侧连续计数仍由放行重置");
-	assert.equal(tracker.getStats().pendingFingerprint, null, "指纹仍由放行消费");
+	assert.equal(tracker.getStats().pendingFingerprint, "fp1", "无关放行不得消费受阻指纹");
 	assert.equal(tracker.getStats().consecutiveUnavailable, 2, "快路径放行无权重置不可用计数");
 
 	// 分类器成功响应仍是除 resetAll 外唯一可重置 u 的入口（0017 既有语义保持）
@@ -172,15 +171,12 @@ test("recordAllow 不重置 consecutiveUnavailable；仅 recordClassifierActive/
 
 // 2：total_denial 达顶不再向模型承诺"unrelated safe work may continue"
 // （无头语境被 loop 先手会话级熔断否决、交互语境达顶直接拒绝——文案必须说实话）。
-test("total_denial 文案删除可绕行承诺，改为人解除指引", () => {
+test("累计拒绝不阻断新的动作", () => {
 	const tracker = new DenialTracker({ limits: { maxTotalDenials: 1 } });
 	tracker.recordBlock("fp1");
 
 	const check = tracker.checkFallback("fp_new");
-	assert.equal(check.kind, "total_denial");
-	assert.match(check.reasonText, /Auto mode reached its session denial cap \(1\)/, "既有前缀锚点保持");
-	assert.doesNotMatch(check.reasonText, /unrelated safe work may continue/i);
-	assert.match(check.reasonText, /allow rule/, "告知人如何解除");
+	assert.equal(check.kind, "none");
 
 	assert.doesNotMatch(DENIAL_MESSAGES.totalDenial(20), /unrelated safe work may continue/i);
 	assert.match(DENIAL_MESSAGES.totalDenial(20), /session denial cap/);
@@ -265,7 +261,7 @@ test("DenialTracker - updateConfig 与 isTotalCapReached 及 DENIAL_MESSAGES 全
 	for (let i = 0; i < 20; i++) {
 		tracker.recordBlock(`test-${i}`);
 	}
-	assert.equal(tracker.isTotalCapReached(), true);
+	assert.equal(tracker.isTotalCapReached(), false);
 
 	// DENIAL_MESSAGES 各种模板生成覆盖
 	assert.match(DENIAL_MESSAGES.singleUnavailable("1"), /could not classify this action \(1\)/);

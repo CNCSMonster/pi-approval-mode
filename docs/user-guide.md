@@ -60,7 +60,7 @@ Options `2`–`4` write an `allow` rule at the corresponding tier, so the same a
 
 ### 1.4 Switching modes
 
-- **`Ctrl+Alt+A`** — cycle `manual ➔ auto-edit ➔ auto ➔ yolo ➔ readonly`;
+- **`Ctrl+Alt+A`** — cycle `manual ➔ auto-edit ➔ auto ➔ yolo ➔ readonly ➔ dontAsk`;
 - **`Ctrl+Alt+P`** — instantly toggle between the current mode and **`readonly`** (read-only exploration mode);
 - **`/approval-mode [mode]`** — jump directly to a mode (Tab-completed, e.g. `/approval-mode auto`);
 - **`/readonly`** (or alias **`/plan`**) — quickly switch to read-only mode.
@@ -72,8 +72,9 @@ The current mode is always visible in the status bar (e.g. `[⚖️ auto]`; or `
 | **`manual`** | `[🛡️ manual]` | **Full human review**: Edits, writes, shell commands, and external/third-party tools require approval; read tools allowed |
 | **`auto-edit`** | `[📝 auto-edit]` | **Auto-edit**: Regular in-workspace edits allowed; protected paths, boundary escapes, shell, and external tools require approval |
 | **`auto`** | `[⚖️ auto]` | **Classifier-driven (default)**: Two-stage LLM determines allow/block; persists `[⚖️ auto \| S1⚠️]` on S1 degradation |
-| **`yolo`** | `[⚡ yolo]` | **Autonomous**: Tools execute without dialog prompts (downgrades to baseline on session resume) |
-| **`readonly`**<br>*(alias `plan`)* | `[👁️ readonly]` | **Read-Only Exploration**: Complete filesystem read-only, kernel-level sandboxing, non-read external tools physically blocked, constant Tools Schema, zero dialog interruptions |
+| **`yolo`** | `[⚡ yolo]` | **No approval at all**: ignores `allow`/`ask` rules, the classifier, human prompts and out-of-workspace read prompts; explicit `deny`, loop protection and `host_exec` confirmation still apply. Runs in the active sandbox mode; sandbox limits apply only to tools it actually took over (`read`/`write`/`edit`/`bash`). With no backend the effective mode is `danger-full-access` (unisolated) and `yolo` remains active. |
+| **`readonly`**<br>*(alias `plan`)* | `[👁️ readonly]` | **Read-Only Exploration**: Complete filesystem read-only, kernel-level sandboxing, non-read external tools physically blocked, constant Tools Schema, zero dialog interruptions. Shell requires a usable sandbox and is blocked without one |
+| **`dontAsk`** | `[🔒 dontAsk]` | **Pre-authorized execution**: runs only explicit `allow` or built-in read approvals; everything else is denied without a dialog or classifier call |
 
 > ⚠️ **Note**: the `(auto)` after the context usage on status-bar line 2 is **Pi's native
 > auto-compaction indicator** (`compaction.enabled`, see Pi's `docs/settings.md`) and has
@@ -99,56 +100,74 @@ loop breaker ─▶ deny rules ─▶ ask rules ─▶ default rules / allow rul
 
 1. **Loop breaker** — repeated identical failing calls are circuit-broken (hard limit blocks even interactively).
 2. **`deny` rule** — silent hard block, no dialog, in every mode.
-3. **`ask` rule** — dialog is **forced**, overriding every auto-approve mode (including `yolo`).
-4. **`default` rule** — delegates the decision to the *mode funnel* (this is the "pay-as-you-go" verdict: without `default` rules, behavior matches the classic three-state design).
+3. **`ask` rule** — dialog is **forced** in `manual` / `auto-edit` / `auto` / `readonly`; `yolo` ignores it (no approval), and `dontAsk` denies without a dialog.
+4. **`default` rule** — delegates the decision to the *mode funnel* (this is the "pay-as-you-go" verdict: without `default` rules, behavior matches the classic three-state design); under `dontAsk` it is denied.
 5. **`allow` rule** — auto-approved in every mode — **except in `auto`**: broad allow rules that would defeat the classifier (tool-level `Bash`, interpreter wildcards like `Bash(npx *)`) are temporarily stashed on entry and return when you leave `auto`.
-6. **Tool default layer** (read-family tools only, when no rule matched) — inside the workspace: auto-approved; outside the workspace (including `~` expansion): interactive confirmation **in every mode, `yolo` included**.
+6. **Tool default layer** (read-family tools only, when no rule matched) — inside the workspace: auto-approved; outside the workspace (including `~` expansion): interactive confirmation in `manual` / `auto-edit` / `auto` / `readonly`; `yolo` allows without a prompt; under `dontAsk` outside reads are denied.
 7. **Mode funnel** — the per-mode behavior described by the matrix below.
 
 ### 2.2 The matrix
 
-The five modes form an automation ramp — `manual → auto-edit → auto → yolo` (`readonly` is orthogonal exploration). Modes are columns; the state of the call is the row. `*`-marked cells are explained below the table.
+The six modes form an automation ramp — `manual → auto-edit → auto → yolo → dontAsk` (`readonly` is orthogonal exploration). Modes are columns; the state of the call is the row. `*`-marked cells are explained below the table.
 
 | Call | `manual` | `auto-edit` | `auto` | `yolo` | `readonly` (plan) |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `edit` / `write` — regular workspace file | 🛡️ prompt | ✅ auto | ✅ auto | ✅ auto | ⛔ EROFS block (zero prompt) |
 | `edit` / `write` — **outside workspace** | 🛡️ prompt | 🛡️ prompt | ⚖️ classifier → dialog `*` | ✅ auto | ⛔ EROFS block (zero prompt) |
 | `edit` / `write` — **protected path** `*` | 🛡️ prompt | 🛡️ prompt | ⚖️ classifier → dialog `*` | ✅ auto | ⛔ EROFS block (zero prompt) |
-| `Shell` (`bash` / `powershell`, etc.) — read-only (allowlist / sandbox) | 🛡️ prompt | 🛡️ prompt | ⚖️ classifier → dialog | ✅ auto | 🔒 Kernel sandbox / graceful fallback |
+| `Shell` (`bash` / `powershell`, etc.) — read-only (allowlist / sandbox) | 🛡️ prompt | 🛡️ prompt | ⚖️ classifier → dialog | ✅ auto | 🔒 Kernel sandbox; blocked without one |
 | `Shell` (`bash` / `powershell`, etc.) — anything else | 🛡️ prompt | 🛡️ prompt | ⚖️ classifier → dialog `*` | ✅ auto | ⛔ Write-intent / remote-effect blocked, otherwise 🔒 sandbox-wrapped |
 | **External / third-party MCP tools** (non-built-in) | 🛡️ prompt | 🛡️ prompt | ⚖️ classifier → dialog | ✅ auto | ⛔ Physically blocked |
 | read-family, no rule, **inside** workspace | ✅ auto | ✅ auto | ✅ auto | ✅ auto | ✅ auto |
-| read-family, no rule, **outside** workspace (except skill dirs `*`) | 🛡️ ask dialog | 🛡️ ask dialog | 🛡️ ask dialog | 🛡️ ask dialog | 🛡️ ask dialog |
+| read-family, no rule, **outside** workspace (except skill dirs `*`) | 🛡️ ask dialog | 🛡️ ask dialog | 🛡️ ask dialog | ✅ auto | 🛡️ ask dialog |
 | read-family, matched **`default`** rule | 🛡️ prompt | 📝 prompt | ⚖️ classifier → dialog `*` | ✅ auto | ✅ auto |
-| matched **`ask`** rule (any mode) | 🛡️ ask dialog | 🛡️ ask dialog | 🛡️ ask dialog | 🛡️ ask dialog | 🛡️ ask dialog |
+| matched **`ask`** rule (all except `yolo`) | 🛡️ ask dialog | 🛡️ ask dialog | 🛡️ ask dialog | ✅ auto | 🛡️ ask dialog |
 | matched **`deny`** rule (any mode) | ⛔ silent block | ⛔ silent block | ⛔ silent block | ⛔ silent block | ⛔ silent block |
 | matched **`allow`** rule (any mode) | ✅ auto | ✅ auto | ✅ auto | ✅ auto | ✅ auto |
 
 `*` **Notes:**
 
 - **Protected path** = workspace-sensitive locations (`.pi/`, `.git/`, `AGENTS.md`, dotfiles such as `.bashrc` / `.zshrc` / `.profile`, env and keys `.env*` / `id_rsa*` / `id_ed25519*`, credential files `.pypirc` / `.git-credentials`, CLI configs `.config/gh/` / `.config/glab-cli/`, and cloud/cluster definitions `helm/` / `k8s/` / `iam/`). In `auto` these route through the classifier instead of the fast path.
+- **yolo = no approval**: it skips `allow`/`ask` rules, classifier and human prompts; explicit `deny`, loop protection and `host_exec` confirmation still apply. It runs in the active sandbox mode; limits apply only to tools the sandbox actually took over (`read`, `write`, `edit`, `bash`). With no backend the effective mode is `danger-full-access` and calls are unisolated; `yolo` does not fall back to `manual`.
 - **Classifier → dialog**: the two-stage LLM classifier reviews the call with its conversation context. If flagged risky, an interactive dialog shows the risk reason before the same `1`–`5` choices; if deemed safe, the call proceeds without any prompt.
 - **Skill dirs** `*` = user-level `~/.pi/agent/skills/**` and `~/.agents/skills/**` (always exempt) plus project-level `.pi/skills/**` and `.agents/skills/**` (exempt only when the project is trusted). Explicit `deny` / `ask` rules still win over this whitelist.
-- **Read-only Shell & tiered sandboxing (layer order restored)**: in `readonly` mode, when an OS kernel-level read-only sandbox is available (macOS `sandbox-exec`, Linux `bwrap`), **the sandbox comes first** — the static layer only blocks explicit local write intent (`rm`, write redirections, compilers, `sed -i`, `find -delete`, etc.) and remote/session side effects the sandbox cannot contain (`git push`, `npm publish`, `ssh`, non-GET `curl`, network relay tools like `nc`/`netcat`/`socat`, command substitutions or download piping targeting external hosts, and inline interpreter network scripts); everything else is handed to the sandbox wrapped — complex exploration such as `python test.py`, `pytest`, and `cargo check` is no longer killed prematurely by the allowlist. Under Linux, `bwrap` isolates network namespaces (`--unshare-net`) and IPC (`--unshare-ipc`) by default; any outbound TCP/UDP traffic attempted from within the sandbox is dropped at the kernel boundary (`exit 7`), preventing data exfiltration. On Windows or sandbox-less environments it degrades to a strict read-only allowlist (`git status`, `ls`, `grep`, `cargo check`, etc.; `2>/dev/null` null redirects are allowed, global flags like `git -C <dir>` are pierced, and creating operations such as `git branch <name>` / `git tag <name>`, `--output` file writes, and `$(...)` command substitution are blocked). **In `auto` the read-only fast path is retired**: the analysis result no longer enters `auto` dialogs (the former "static structure" display line was removed — it had no causal link to the verdict and misled attribution, e.g. making `cd` look like it was blocked by its target path). Every rule-unmatched shell call, `ls` included, goes through the classifier; pin a command back to 0 s with an `allow` rule.
+- **Read-only Shell & tiered sandboxing (layer order restored)**: in `readonly` mode, when an OS kernel-level read-only sandbox is available (macOS `sandbox-exec`, Linux `bwrap`), **the sandbox comes first** — the static layer only blocks explicit local write intent (`rm`, write redirections, compilers, `sed -i`, `find -delete`, etc.) and remote/session side effects the sandbox cannot contain (`git push`, `npm publish`, `ssh`, non-GET `curl`, network relay tools like `nc`/`netcat`/`socat`, command substitutions or download piping targeting external hosts, and inline interpreter network scripts); everything else is handed to the sandbox wrapped — complex exploration such as `python test.py`, `pytest`, and `cargo check` is no longer killed prematurely by the allowlist. Under Linux, `bwrap` isolates network namespaces (`--unshare-net`) and IPC (`--unshare-ipc`) by default; any outbound TCP/UDP traffic attempted from within the sandbox is dropped at the kernel boundary (`exit 7`), preventing data exfiltration. Without a usable sandbox, shell execution is blocked; it does not fall back to a strict static allowlist. **In `auto` the read-only fast path is retired**: the analysis result no longer enters `auto` dialogs (the former "static structure" display line was removed — it had no causal link to the verdict and misled attribution, e.g. making `cd` look like it was blocked by its target path). Every rule-unmatched shell call, `ls` included, goes through the classifier; pin a command back to 0 s with an `allow` rule.
 - **Physical realpath validation for symlinks**: path permission matching (`Read` / `Edit`) strictly resolves canonical physical paths (`realpathSync` for existing files, and recursive ancestor directory resolution for newly created targets) before evaluating `allow` rules. Constructing symlinks inside the workspace that point to outside sensitive files (e.g. `/etc/passwd`, `~/.ssh/id_rsa`) cannot bypass workspace boundaries; broken symlinks or unresolvable targets conservatively degrade to unapproved.
 - **Compound-command rule matching semantics**: for multiline or compound commands joined by `&&`, `||`, `;`, `|`, `&`, or top-level unquoted newlines (`\n` / CRLF), an `allow` rule requires **every segment to match** before approval (`git status && rm -rf /` or `git status\nrm -rf /` is never approved by `Bash(git *)`); `deny` / `ask` / `default` rules take effect when **any segment matches** (`ls && rm -rf /` and `ls\nrm -rf /` are both intercepted by `Bash(rm *)`). Commands containing `$(…)` substitution or backticks never take part in fuzzy `allow` matching.
 - **Unified shell tool governance**: the Windows built-in `powershell` and `pwsh` tools (and `run_shell_command`) receive exactly the same gates as `bash` — approval dialogs, classifier review, and rule matching behave identically across all modes.
 - **External / third-party MCP tool backstop**: non-built-in third-party/MCP tools are no longer silently approved — in `readonly` non-read tools are physically blocked; in `manual` / `auto-edit` they go straight to a human approval dialog (English denial in headless runs); in `auto` they are submitted to the two-stage classifier, and flagged calls open a dialog.
-- **Destructive Git Operations**: `git push --force-with-lease` is treated as a safe collaborative operation exempt from high-risk regex fallbacks and judged by the classifier; bare `--force` / `-f` and destructive rewrites are strictly intercepted by deterministic heuristics.
+- **Destructive Git Operations**: shell commands without a matching rule are reviewed by the classifier, including force pushes and history rewrites.
 
-### 2.3 Headless (non-interactive) runs
+### 2.3 `dontAsk` pre-authorized execution
+
+`dontAsk` is for unattended runs where the rules are already configured. It adds no implicit permission:
+
+| Call | Result |
+| :--- | :--- |
+| Explicit `allow` rule and all hard boundaries pass | ✅ execute |
+| No rule, read-family tool, inside workspace or trusted skill directory | ✅ execute |
+| Explicit `ask`, `default`, or unmatched edit / shell / external tool | ⛔ deny immediately; no dialog, no classifier |
+| No rule, read-family tool, outside workspace | ⛔ deny immediately |
+| Explicit `deny`, loop circuit, or path-resolution failure | ⛔ preserve the original hard reason |
+| `allow` matches a protected path or out-of-workspace write | ⛔ rule cannot relax the hard boundary |
+
+Denials use the fixed reason `dont_ask_not_approved`. The agent may report the missing permission, but must not add rules or switch modes to unlock itself. An `allow` test command only permits executing a project script; it does not guarantee the script has no writes or network side effects. Use applicable isolation when source immutability is required.
+
+### 2.4 Headless (non-interactive) runs
 
 Without a UI (`pi -p …`), no dialog can be shown, so every "prompt" outcome becomes an
 English denial message instead — the model is told why and how to proceed safely:
 
-- `ask` rule → `[Permission: ask] Rule … requires interactive confirmation …`
-- classifier flag → `[Auto Mode] … blocked by the safety classifier …`
-- manual-mode prompts → `[Manual Mode] … no interactive UI …`
-- external/third-party tool needs a human → `[Manual Mode] Third-party tool "…" requires human approval in headless mode.` (in `readonly` it is directly `[Read-Only Mode] Tool "…" is not a recognized read-only exploration tool.`)
-- loop hard limit → `[Circuit Breaker] … do not retry …`
+- Rule denial → `[Approval: RULE_DENY]`; human approval required → `[Approval: HUMAN_REQUIRED]`.
+- Classifier risk → `[Approval: CLASSIFIER_RISK]`; classifier failures use fixed categories such as `[Approval: AUTH_MISSING]`, `[Approval: CLASSIFIER_TIMEOUT]`, `[Approval: UPSTREAM_ERROR]`, `[Approval: CONTENT_FILTER]`, and `[Approval: INVALID_RESPONSE]`.
+- Read-only policy → `[Approval: READONLY_BLOCKED]`; repeated blocked calls → `[Approval: RETRY_BLOCKED]`.
 
-In `auto` headless runs, a classifier *availability* problem silently falls back to the
-deterministic heuristic rules (fail-safe: risky patterns still block; see §4.3).
+These messages omit raw commands, paths, rule contents and model-generated reasons to
+avoid exposing credentials of unknown formats. They do not replace permission checks.
+
+In `auto` headless runs, a call requiring classifier review is blocked when no valid
+verdict is available. The message distinguishes an unavailable classifier from a risk verdict;
+unrelated calls still undergo their normal permission checks (see §4.3).
 
 ---
 
@@ -176,6 +195,12 @@ Tool(specifier)
 | `./…` or bare | Workspace/cwd-relative (`Read(.env*)`, `Edit(./config/**)`) |
 
 ### 3.2 Verdict priority & tiers
+
+Large approval payloads are browsed in bounded source pages before the approval options. Navigation offers next/previous page and first/last page; no temporary export is created. Returning to approval validates all remaining content in cooperative chunks, without requiring you to read every page. In the TUI, Esc/q cancels validation; the configured approval timeout also bounds validation. A processing failure blocks the operation instead of approving incomplete content. The final dialog shows a short preview; execution uses the original arguments.
+
+Each completed approval decision adds a minimal session entry with a call association, fixed source and reason code, and result. It contains no command, path, rule text, or model explanation and does not enter model context. Interactive history renders the indicator; JSON mode emits the native session entry event; print mode writes the short indicator to stderr without changing stdout. If the entry cannot be saved, execution is blocked. These entries are separate from optional full dataset capture.
+
+Read-only safety checks cannot be overridden by `allow` or human approval under `ask`: write and unrecognized non-read tools are blocked before a dialog is offered. Shell calls must pass the read-only checks and applicable sandbox protection; an `ask` dialog shows the original command before execution is wrapped. Valid reads can still require human approval under `ask`.
 
 $$\text{Deny} > \text{Ask} > \text{Default} > \text{Allow}$$
 
@@ -241,7 +266,9 @@ In **`auto`** mode, every rule-unmatched shell call (the read-only fast path is 
   "classifierStage2Thinking": "low",
   "defaultMode": "auto",
   "classifierTimeoutMs": 1500,
-  "classifierStage2TimeoutMs": 4500
+  "classifierStage2TimeoutMs": 4500,
+  "approvalAckTimeout": 0,
+  "approvalRecordEnabled": true
 }
 ```
 
@@ -284,6 +311,7 @@ In **`auto`** mode, every rule-unmatched shell call (the read-only fast path is 
   - **Trust gate**: Override entries are only injected in **trusted** projects; in untrusted workspaces they are persisted but not injected.
 - `defaultMode` sets the startup mode; project-level `.pi/approval-config.json` overrides
   global settings per top-level key (and is only honored in **trusted** projects — see §5.4).
+- `approvalRecordEnabled` defaults to `true` and stores minimal approval records. Set it to `false` to stop writing approval entries or capture samples for new calls. A save failure only reports that the record was not saved; it does not change the allow/block verdict.
 
 #### 4.2.1 Configuration Topologies and Conflict Governance
 
@@ -334,24 +362,22 @@ Stage 1 and Stage 2 classifiers support independent thinking mode (Reasoning / T
 ### 4.3 Timeout & graceful degradation
 
 - Stage 1 runs under `classifierTimeoutMs` (default **1500 ms**). Raise it if your model is slow;
-- when the classifier yields **no verdict**, there are two distinct degradation
-  semantics and the dialog's degradation notice states honestly which one applies:
-  - **True heuristic evaluation** (classifier unconfigured, or circuit breaker open):
-    `auto` mode falls back to the **deterministic heuristic rules** — dangerous patterns
-    (destructive `rm`, `curl | sh`, force-push, credential paths …) still block.
-    The dialog shows "⚠️ 分类器无判决（降级为规则研判）";
-  - **Conservative hard block** (timeout, parse failure, upstream error): **no rule
-    evaluation is performed at all** — everything is conservatively blocked for human
-    review. The dialog shows "⚠️ 分类器无判决（保守拦截）" with an explicit "未做规则研判"
-    (not rule-evaluated) marker, so a conservative block is never mistaken for a rule
-    engine verdict;
-- an allow therefore does **not** prove the classifier answered — see §5.2.
+- If a call reaches model review but no valid verdict is available, including missing
+  model or authentication, timeout, upstream error, content filter, or invalid response,
+  it requires human approval when interactive and is blocked when headless. When the
+  unavailable circuit is open, interactive calls require human approval; headless new
+  actions retry the classifier so that recovery is possible, and remain blocked without
+  a valid verdict. A heuristic non-match does not authorize the call.
+- Legacy `denialLimits.maxTotalDenials` and `headlessAbortOnDenialCap` no longer enforce
+  a session-wide cap. Startup and reload warn when these keys are present; remove them
+  from `approval-config.json`.
+- A rule or human approval does **not** prove the classifier answered — see §5.2.
 
 ### 4.4 Stage 1 Health Visibility & Troubleshooting
 
-Stage 1 fast screening is engineered to allow over 95% of benign tool calls in ~200ms with negligible token overhead. When Stage 1 encounters a failure (timeout, network drop, upstream error, or invalid JSON response):
+Stage 1 fast screening is engineered to allow over 95% of benign tool calls in ~200ms with negligible token overhead. When Stage 1 encounters a failure (timeout, network drop, upstream error, or invalid verdict response):
 
-1. **Non-blocking Invariant**: The workflow automatically cascades to Stage 2 deep reasoning. **The Agent's tool execution is never blocked**, and the shared unavailable circuit breaker counter is not incremented;
+1. **Stage 2 takeover**: The workflow cascades to Stage 2 deep reasoning, and Stage 1 failure alone does not increment the shared unavailable counter. The call is still blocked or sent for human review if Stage 2 does not produce a valid allow verdict;
 2. **Persistent Status Bar Visibility**: The status bar badge automatically transitions from `[⚖️ auto]` to **`[⚖️ auto | S1⚠️]`**, giving ambient awareness without log scouring;
 3. **Escalated Warning**: If Stage 1 consecutively fails **5 times** (indicating the model is persistently offline, quota-exhausted, or under-configured), a dedicated notification is raised warning that tool execution latency and token cost have increased;
 4. **Self-Healing & Reset**: Once Stage 1 responds successfully, the badge reverts back to `[⚖️ auto]` and consecutive failure counters reset to zero;
@@ -380,7 +406,55 @@ Beyond deterministic DSL permission rules (`approval-rules.json`), the system na
    - Invariant: Project policies may expand soft blocks or clarify routine benign tasks, but **CAN NEVER override, bypass, or weaken global user preferences or default hard blocks**;
    - Conflict Resolution: If rules appear ambiguous or conflicting, the classifier **always favors the stricter restriction (err on the side of blocking)**.
 
+### 4.6 Approval Ack Timeout (unattended sessions)
+
+- Config key: `approvalAckTimeout` (seconds; `0` = block forever, the default). Project-level `.pi/approval-config.json` overrides the global value; the session flag `pi --approval-ack-timeout <seconds|never>` has the highest priority, and `never` also means block forever.
+- Timing starts when the dialog appears. Any key press, scroll, expand, page, or mode switch resets it.
+- On expiry: the current tool call is conservatively blocked (not executed, never auto-approved, never attributed to a user rejection). The status reads `审批超时：已保守阻止本次调用（非用户拒绝）` and the log records `decision=block_timeout`.
+- The model receives `[Approval Timeout: NO_RESPONSE]`, which explicitly says the user did NOT reject, and requires no retry, no bypass, and continuation with unrelated safe work. The normal `block` wording is unchanged.
+- Timeouts are excluded from rejection/unavailability counters; capture records use `human_timeout`.
+- Recommended unattended setup: `pi --approval-mode auto --approval-ack-timeout 30` plus pre-written `allow` rules for routine safe commands. `deny` rules, protected paths, and `ask` rules remain hard gates. If you want actions that normally require approval to run unattended, explicitly use `--approval-mode yolo` (unisolated when no sandbox backend is available) or add precise `allow` rules.
+
 ---
+
+### 4.7 Local Sandbox
+
+The sandbox axis is independent of the approval mode. `sandbox.mode` has three values: `read-only`, `workspace-write` (the default request on every platform) and `danger-full-access`. On platforms without a backend (currently macOS/Windows) the default request degrades to `danger-full-access` with a warning. The old `enabled: true/false` is still accepted as an alias for `workspace-write` / `danger-full-access`.
+
+```json
+{
+  "sandbox": {
+    "mode": "workspace-write",
+    "presets": ["node", "python"],
+    "writableRoots": ["/home/me/build-cache"],
+    "readableRoots": ["/opt/cuda"],
+    "network": false,
+    "envAllow": ["MY_*"],
+    "onUnavailable": "degrade"
+  }
+}
+```
+
+- **Same filesystem view & A1 read-scope isolation**: absolute paths inside and outside the sandbox point to the same host files; no path translation. On Linux, `bwrap` builds a minimal read-only allowlist (system runtime dirs, key system symlink targets, auto-discovered read-only `PATH` toolchain roots, safe preference files like `~/.gitconfig`, workspace, `readableRoots`, and active `request_access` grants). Outside paths are hidden (L1), and sensitive workspace files (such as `.env` or private keys) remain visible by name while kernel-masked as `EACCES` (L3).
+- **`read-only`**: nothing on the host is writable, including the workspace; `/tmp` and `/run` are always private tmpfs. `TMPDIR` only decides where temp files are written: if it points at another host directory, that directory is treated as a normal mapped path. With no backend, the requested mode follows `onUnavailable`.
+- **`workspace-write`**: the workspace root, `writableRoots`, and `presets` caches are writable; everything else in the allowlist is read-only.
+- **`danger-full-access`**: no override is registered; files and commands run on the host with no isolation.
+- **`readableRoots`**: persistent read-only host paths (for example shared SDKs or datasets), deduplicated and never unmasking sensitive L3 files.
+- **`request_access` (pre-execution dynamic grants)**: when blocked by L1 or L3, the agent can call `request_access(paths, access, scope, reason)` before execution. Approved paths apply uniformly across all sandboxed tools (`read`/`write`/`edit`/`bash`/`grep`/`find`/`ls`). Only non-sensitive read-only `temporary` requests in `auto` mode may pass the binary `ALLOW`/`DENY` classifier (for the current turn only); sensitive files, any write expansion, `session`/`workspace` scopes, and `yolo` mode always require human confirmation (4 choices: deny, temporary with custom minutes / current turn, session, or trusted workspace persistence).
+- **Control-plane audit & tamper resistance**: approval verdicts, denials, `host_exec`, and `request_access` lifecycle events (request, grant, expiry, revocation) plus active execution-boundary metadata are appended to host-side logs (`~/.pi/agent/approval-audit`) that remain invisible and unwritable inside the sandbox and cannot be requested via `request_access`. Syscall-level data-plane file tracing inside allowed commands is not performed.
+- **`onUnavailable`**: if a requested sandbox mode cannot be established, `degrade` (default) falls back to `danger-full-access` with a warning; `block` keeps the mode and fails closed.
+- **Presets** (cache directories only, never created and never executable directories):
+  `node` (`.npm`, `.cache/node`, `.node-gyp`), `python` (`.cache/pip`, `.cache/uv`), `rust` (`.cargo/registry`, `.cargo/git`, `.rustup/*`), `go` (`go/pkg/mod`, `.cache/go-build`), `java` (`.m2/repository`, `.gradle/caches`), `playwright` (`.cache/ms-playwright`), `deno` (`.cache/deno`), `bun` (`.bun/install/cache`). Unknown preset names are reported, not silently ignored.
+- **Network**: unshared by default. Presets do not open the network; installing dependencies usually needs `"network": true` explicitly.
+- **Environment**: only a baseline (`PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `LANG`, `TERM`, `TMPDIR`, `TZ`, `PWD`), `LC_*`, `PI_*`, and `envAllow` entries reach the sandbox. Provider keys and cloud credentials are not passed through unless explicitly listed.
+- **Requirements**: Linux with `bubblewrap` (`bwrap`). macOS and Windows backends are deferred; those platforms currently run with the default degrade behavior. When the backend is unavailable, `onUnavailable: "degrade"` keeps working without isolation and says so explicitly; `"block"` fails closed instead.
+- **Escalation**: a blocked or unavailable action can be requested through the `host_exec` tool. Each request carries one command plus a reason and **always requires explicit human approval**; headless sessions always deny it.
+- **Approval is unchanged**: the sandbox changes where a tool executes, not whether it is allowed. Mode rules and the classifier still decide first.
+- **Status badge**: a dedicated status slot `approval-sandbox` shows the effective boundary (`[🧱 ws]` workspace-write, `[🧱 ro]` read-only, `[🧱 full]` explicit `danger-full-access`, `[🧱 unisolated]` degraded fallback, `[🧱 blocked]` fail-closed) alongside the approval mode badge.
+- **Startup probe**: on Linux, availability is verified by actually creating a bubblewrap namespace with the active policy (`bwrap ... -- true`), not just `bwrap --version`, so user-namespace restrictions are caught at startup.
+- **Covered vs not covered**: built-in `read`, `write`, `edit`, `bash`, `grep`, `find`, and `ls` run inside the Linux sandbox when enabled; user-typed `!` commands (`user_bash`) are intentionally excluded by design; other extension tools and remote MCP tools keep their existing execution environment. The plugin cannot redirect another extension's tool into a sandbox; only that extension can delegate its own I/O.
+- **MCP is an accepted gap**: local MCP servers are host processes, often shared across sessions, and remote MCP runs remotely. They are not sandboxed. Approval rules can block them (except in `yolo`), but once allowed their file, network and remote effects bypass this sandbox. Prefer skills and built-in tools; only connect trusted MCP servers, and avoid MCP in `yolo`.
+- **Coexistence with other extensions**: tool names are exclusive. The plugin registers the overrides only while the sandbox is enabled; if another extension or SDK already owns `read`/`write`/`edit`/`bash`/`grep`/`find`/`ls`, the plugin does not steal the name, reports the conflict, and leaves those calls outside the sandbox. Approval hooks still apply to every tool, including tools registered by other extensions.
 
 ## 5. FAQ & Troubleshooting
 
@@ -400,17 +474,15 @@ The model provider reads its key from an environment variable (the `$VAR` refere
 
 ### 5.2 "The classifier allows everything" — or does it?
 
-A permissive outcome has three possible causes; they are distinguishable:
+A permissive outcome may have several causes:
 
 1. **The call was legitimately allowed** — dialog absent, call executed;
-2. **The classifier was unavailable** and the heuristic fallback allowed it (check the
-   classifier warning notifications; temporarily raise `classifierTimeoutMs` or switch to a
-   faster model);
+2. **A rule, fast path, or human approval allowed the call** without a classifier verdict;
 3. **The call never reached the plugin** — the model refused before issuing a tool call
    (see §5.3).
 
-A reliable tell: a genuine classifier verdict carries a **natural-language risk reason**
-in the dialog or denial message; heuristic fallback messages are template-shaped.
+An unavailable classifier is reported as a missing verdict, not a risk verdict. Check
+classifier warnings and `/classifier-model` when troubleshooting.
 
 ### 5.3 Model refuses vs. plugin blocks
 
@@ -440,7 +512,9 @@ When a cloned repo only contains approval configuration files (lacking Pi's nati
 Approval `2` (session) lives in memory only and ends with the session; `/reload` **preserves**
 session rules (and hot-reloads models). Use `3` (project) or `4` (user) for anything that
 should survive. When resuming an old session that was left in `yolo`, the plugin **downgrades
-to the safe baseline (`auto`, or your configured `defaultMode`) automatically** — pass `pi --yolo` explicitly if you really mean it.
+to `auto` automatically**, regardless of `defaultMode`, unless the current launch explicitly requests `--yolo` or `--approval-mode yolo`.
+
+A classifier response containing only an unlabelled `ALLOW`, multiple verdict fields (even with identical values), trailing text after `DECISION`, or a truncated output does not approve a call. An invalid Stage 1 response advances to Stage 2; if Stage 2 also provides no valid decision, the call requires human approval or is blocked when no human can respond.
 
 ### 5.6 Where did the `default` mode go?
 
@@ -510,6 +584,11 @@ edge case of the matrix in §2.
 > **In one sentence**: when enabled, the extension records every tool call — both the raw facts at the
 > decision-funnel entrance and the terminal verdict — as two-phase events in a local directory,
 > for offline evaluation and classifier tuning. **Off by default**, and even when on, data never leaves your machine.
+
+There are two distinct logging layers:
+
+- **Runtime diagnostics** are appended to `~/.pi/agent/logs/approval-mode.log` (user-global, shared across sessions). Every message, error detail and debug line passes through the same deep scrub pipeline before it reaches the file, the debug console, or the in-memory buffer. Secrets are replaced by length-preserving placeholders such as `[REDACTED:<class>:<bytes>]`. Runtime diagnostics are not a full tool-call evidence store.
+- **Full approval evidence capture** is the opt-in store described in this chapter. It is **OFF by default** and can only be enabled explicitly by global configuration or environment variable; project-level configuration can never turn it on. When enabled, scrubbed event A/B records are written into per-process files under `~/.pi/agent/approval-captures/`.
 
 ### 7.1 Enabling / disabling
 
@@ -581,7 +660,14 @@ npm run dataset:export  -- --out ./my-export.jsonl  # export to a standalone JSO
 ```bash
 npm run eval:replay --                      # dry-run: replay plan + L1/L2 fidelity report (zero model calls)
 npm run dataset:import-capture -- --list    # browse candidate samples (FP/TP candidates & mining pool)
+npm run dataset:auto-label -- --captures ~/.pi/agent/approval-captures   # dry-run: blind-label plan + estimated calls
+npm run dataset:auto-label -- --captures ... --model openrouter/anthropic/claude-haiku-5.5 --confirm  # external provider (outbound + cost gate)
+npm run dataset:auto-label -- --captures ... --local-model http://127.0.0.1:8000/v1 --confirm  # local blind labeling
+npm run dataset:annotate -- list --queue <annotation-queue.jsonl>        # blind annotation queue
+npm run dataset:annotate -- review --queue <file> --votes <file> --report <auto-label-report.json> --annotator <id>  # blind review + reveal/arbitrate
+npm run dataset:annotate -- reveal --call-id <id> --annotator <id> --report <file> --votes <file> --reveals <file>  # audited reveal
+npm run dataset:annotate -- stats --votes <annotation-votes.jsonl>        # Cohen's κ
+npm run dataset:annotate-ui -- --queue <annotation-queue.jsonl> --votes <votes.jsonl> --report <auto-label-report.json>  # local browser UI
 ```
 
-Real-model replay (`eval:replay --model ... --confirm`) incurs API cost and outbound traffic and requires explicit confirmation.
-
+Real-model replay (`eval:replay --model ... --confirm`) incurs API cost and outbound traffic and requires explicit confirmation. `dataset:auto-label` also requires `--confirm` before any model run; `--local-model` keeps the labeling traffic local.

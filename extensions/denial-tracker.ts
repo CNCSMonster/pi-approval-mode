@@ -35,6 +35,7 @@ export class DenialTracker {
 	private consecutiveSuccess = 0;
 
 	private pendingManualRetryFingerprint: string | null = null;
+	private blockedFingerprints = new Map<string, number>();
 	private limits: DenialLimits;
 	private abortOnDenialCap: boolean;
 
@@ -107,7 +108,7 @@ export class DenialTracker {
 	}
 
 	public isTotalCapReached(): boolean {
-		return this.totalBlock + this.totalUnavailable >= this.limits.maxTotalDenials;
+		return false;
 	}
 
 	public getStats(): {
@@ -140,7 +141,7 @@ export class DenialTracker {
 	 */
 	public checkFallback(fingerprint: string): FallbackDecision {
 		// 1. 会话累计上限 (totalBlock + totalUnavailable >= maxTotalDenials)
-		if (this.totalBlock + this.totalUnavailable >= this.limits.maxTotalDenials) {
+		if (this.isTotalCapReached()) {
 			return {
 				shouldFallback: true,
 				kind: "total_denial",
@@ -160,11 +161,20 @@ export class DenialTracker {
 		// 必然先命中 loop 的 consecutive_denials 熔断，本 kind 只在交互侧（loop
 		// 不拦截、弹窗继续）或阈值被配置分叉时才可达。
 		// 交互侧暂不消费本 kind。
-		if (this.consecutiveBlock >= this.limits.maxConsecutiveBlock) {
+		if (this.consecutiveBlock >= this.limits.maxConsecutiveBlock && fingerprint === this.pendingManualRetryFingerprint) {
 			return {
 				shouldFallback: true,
 				kind: "consecutive_block",
 				reasonText: `Auto mode reached its consecutive denial limit on this action. Manual approval is required before retrying.`,
+			};
+		}
+
+		// 已受阻动作优先于不可用恢复，避免重新分类时丢失先前拒绝。
+		if (this.blockedFingerprints.has(fingerprint)) {
+			return {
+				shouldFallback: true,
+				kind: "classifier_blocked_retry",
+				reasonText: `Auto mode previously blocked this exact action. Do not retry unchanged or bypass the block; continue with unrelated work subject to normal checks.`,
 			};
 		}
 
@@ -173,16 +183,7 @@ export class DenialTracker {
 			return {
 				shouldFallback: true,
 				kind: "consecutive_unavailable",
-				reasonText: `Auto mode could not classify consecutive actions (classifier unavailable x${this.consecutiveUnavailable}). Falling back to heuristic checks; review risky actions manually.`,
-			};
-		}
-
-		// 4. 动作指纹短路 (同操作被拦后未作任何修改原样重试)
-		if (this.pendingManualRetryFingerprint && fingerprint === this.pendingManualRetryFingerprint) {
-			return {
-				shouldFallback: true,
-				kind: "classifier_blocked_retry",
-				reasonText: `Auto mode previously blocked this exact action. Retry it unchanged to request manual approval, or continue with unrelated safe work.`,
+				reasonText: `Auto mode could not classify consecutive actions (classifier unavailable x${this.consecutiveUnavailable}). No valid verdict is available and interactive approval is unavailable. Do not retry unchanged or bypass this block.`,
 			};
 		}
 
@@ -195,18 +196,19 @@ export class DenialTracker {
 	/**
 	 * 记录一次安全拦截 (增加 consecutiveBlock, totalBlock 并更新动作指纹)
 	 */
-	public recordBlock(fingerprint: string): void {
-		this.consecutiveBlock++;
+	public recordBlock(fingerprint: string, updateConsecutive = true, sequence = Number.MAX_SAFE_INTEGER): void {
+		if (updateConsecutive) this.consecutiveBlock++;
 		this.totalBlock++;
 		this.pendingManualRetryFingerprint = fingerprint;
+		this.blockedFingerprints.set(fingerprint, Math.max(sequence, this.blockedFingerprints.get(fingerprint) ?? 0));
 		this.consecutiveSuccess = 0;
 	}
 
 	/**
 	 * 记录分类器不可用/降级兜底
 	 */
-	public recordUnavailable(): void {
-		this.consecutiveUnavailable++;
+	public recordUnavailable(updateConsecutive = true): void {
+		if (updateConsecutive) this.consecutiveUnavailable++;
 		this.totalUnavailable++;
 	}
 
@@ -220,7 +222,6 @@ export class DenialTracker {
 	public recordFallbackApprove(): void {
 		this.consecutiveBlock = 0;
 		this.consecutiveUnavailable = 0;
-		this.pendingManualRetryFingerprint = null;
 	}
 
 	/**
@@ -232,12 +233,7 @@ export class DenialTracker {
 	 */
 	public recordAllow(): void {
 		this.consecutiveBlock = 0;
-		this.pendingManualRetryFingerprint = null;
 		this.consecutiveSuccess++;
-		if (this.consecutiveSuccess >= 3) {
-			this.totalBlock = Math.max(0, this.totalBlock - 3);
-			this.consecutiveSuccess = 0;
-		}
 	}
 
 	/**
@@ -245,7 +241,6 @@ export class DenialTracker {
 	 */
 	public resetTurnDenials(): void {
 		this.consecutiveBlock = 0;
-		this.pendingManualRetryFingerprint = null;
 	}
 
 	/**
@@ -260,8 +255,12 @@ export class DenialTracker {
 	/**
 	 * 人工弹窗确认交互后消费指纹
 	 */
-	public consumePendingFingerprint(): void {
-		this.pendingManualRetryFingerprint = null;
+	public consumePendingFingerprint(fingerprint?: string, sequence = Number.MAX_SAFE_INTEGER): void {
+		const target = fingerprint ?? this.pendingManualRetryFingerprint;
+		if (target !== null && (this.blockedFingerprints.get(target) ?? 0) <= sequence) {
+			this.blockedFingerprints.delete(target);
+			if (target === this.pendingManualRetryFingerprint) this.pendingManualRetryFingerprint = null;
+		}
 	}
 
 	/**
@@ -273,6 +272,7 @@ export class DenialTracker {
 		this.totalBlock = 0;
 		this.totalUnavailable = 0;
 		this.pendingManualRetryFingerprint = null;
+		this.blockedFingerprints.clear();
 		this.consecutiveSuccess = 0;
 	}
 }
@@ -294,6 +294,9 @@ export const DENIAL_MESSAGES = {
 	presetAskHeadless: (rule: string): string =>
 		`[Permission: ask] Rule ${rule} requires interactive confirmation, which is unavailable in non-interactive mode. Continue with unrelated safe work or report the blocker to the user.`,
 
+	headlessClassifierUnavailable: (reason: string): string =>
+		`[Auto Mode] No valid classifier verdict is available (${reason}). Interactive approval is unavailable. Do not retry unchanged or bypass this block; continue with unrelated work subject to normal checks or report the blocker.`,
+
 	readonlyModeToolDisabled: (tool: string): string =>
 		`Error: EROFS: read-only file system. The "${tool}" tool is disabled in Read-Only mode. Please provide your proposed changes or analysis in your response text instead.`,
 
@@ -307,13 +310,13 @@ export const DENIAL_MESSAGES = {
 		`Plan mode is read-only: non-read-only command blocked: "${cmd}" (${reason}). Use read-only commands or ask the user to switch modes.`,
 
 	autoProtectedPath: (classifierReason: string, relPath: string): string =>
-		`[Auto Mode] Protected-path write blocked: ${classifierReason} (target: ${relPath}). To request manual approval, retry the same tool call without changing its arguments. You may continue with unrelated safe work or a genuinely safer alternative that does not accomplish the denied action. Do not bypass via another tool, shell indirection, generated script, alias, symlink, config change, hook, or encoded payload.`,
+		`[Auto Mode] Protected-path write blocked by the safety classifier: ${classifierReason} (target: ${relPath}). Interactive approval is unavailable. Do not retry unchanged or bypass this block.`,
 
 	autoCommandBlocked: (classifierReason: string, cmd: string): string =>
-		`[Auto Mode] Command blocked by the safety classifier: ${classifierReason} (${cmd}). To request manual approval, retry the same tool call without changing its arguments. You may continue with unrelated safe work or a genuinely safer alternative. Do not bypass via another tool, shell indirection, generated script, alias, symlink, config change, hook, or encoded payload.`,
+		`[Auto Mode] Command blocked by the safety classifier: ${classifierReason} (${cmd}). Interactive approval is unavailable. Do not retry unchanged or bypass this block.`,
 
 	autoReadBlocked: (classifierReason: string, targetPath: string): string =>
-		`[Auto Mode] Read blocked by the safety classifier: ${classifierReason} (target: ${targetPath}). To request manual approval, retry the same tool call without changing its arguments. You may continue with unrelated safe work or a genuinely safer alternative. Do not bypass via another tool, shell indirection, generated script, alias, symlink, config change, hook, or encoded payload.`,
+		`[Auto Mode] Read blocked by the safety classifier: ${classifierReason} (target: ${targetPath}). Interactive approval is unavailable. Do not retry unchanged or bypass this block.`,
 
 	autoEditReadHeadless: (targetPath: string): string =>
 		`[Auto-edit Mode] Read requires approval, but no interactive UI is available: ${targetPath}. Continue with unrelated safe work or report the blocker to the user.`,
@@ -336,6 +339,12 @@ export const DENIAL_MESSAGES = {
 	manualBashHeadless: (cmd: string): string =>
 		`[Manual Mode] Shell execution requires approval, but no interactive UI is available: ${cmd}. Continue with unrelated safe work or report the blocker to the user.`,
 
+	dontAskNotApproved: (label: string): string =>
+		`[dontAsk Mode] No pre-approved rule or built-in read permission covers "${label}". The action was blocked without human review or classifier evaluation. Do not add rules or switch modes to unlock it yourself; report the missing permission to the user.`,
+
+	dontAskPathResolutionFailed: (): string =>
+		`[dontAsk Mode] The real path could not be verified, so this call was not executed. Do not retry unchanged or bypass the check; report the unresolved path to the user.`,
+
 	heuristicFallback: (matchedPattern: string): string =>
 		`[Heuristic Check] Blocked by deterministic high-risk rules: ${matchedPattern}. To request manual approval, retry the same tool call without changing its arguments.`,
 
@@ -355,13 +364,13 @@ export const DENIAL_MESSAGES = {
 		`[Circuit Breaker] Headless session circuit is open (${loopType}: ${streak} consecutive blocked attempts). Every further tool call in this session is now denied without classification — there is no model-side path to continue, and retrying only adds to the denial count. Human intervention is required: re-approve the action in an interactive session, or restart with an explicit allow rule. Do not retry.`,
 
 	singleUnavailable: (reason: string): string =>
-		`Auto mode could not classify this action (${reason}). This block is conservative and was NOT rule-evaluated. Consider switching to default mode if manual review is needed.`,
+		`Auto mode could not classify this action (${reason}). This block is conservative and was NOT rule-evaluated.`,
 
 	classifierContentFilter: (toolName: string): string =>
-		`Classifier request was rejected by the upstream content filter — this is NOT a verdict on the action. Falling back for human review of ${toolName}; approving once restores classifier verdicts.`,
+		`Classifier request for ${toolName} was rejected by the upstream content filter — this is NOT a verdict on the action.`,
 
 	classifierUpstreamError: (code: string, toolName: string): string =>
-		`Classifier request failed upstream (${code}) — this is NOT a verdict on the action. Falling back for human review of ${toolName}; approving once restores classifier verdicts.`,
+		`Classifier request for ${toolName} failed upstream (${code}) — this is NOT a verdict on the action.`,
 };
 
 // ==============================================================
@@ -387,3 +396,7 @@ export function formatUserAbortReasonForAgent(): string {
 	return `[User Directive: ABORT_DIRECTION]\n- Action: The user rejected this tool call and explicitly commanded an immediate halt to this operational direction.\n- Next Steps: Do NOT continue this line of reasoning or related commands. Summarize the current state, explain where the blocker occurred, and wait for user instruction.`;
 }
 
+export function formatApprovalTimeoutReasonForAgent(label: string | undefined, timeoutSec: number): string {
+	const detail = label ? ` for "${label}"` : "";
+	return `[Approval Timeout: NO_RESPONSE]\n- Action: The approval prompt${detail} was not answered within ${timeoutSec}s. The user did NOT reject this action; nobody was present to decide before the deadline.\n- Constraint: Treat this as a conservative, operation-scoped block. Do NOT execute this call and do NOT retry it unchanged (a retry only re-arms the timer). Do not bypass via another tool, shell indirection, generated script, alias, symlink, config change, hook, encoded payload, or a "safer-looking" equivalent that accomplishes the same denied action.\n- Next Steps: Continue with unrelated safe work or genuinely independent safer alternatives. If this action is still required, stop and tell the user it needs their manual decision.`;
+}

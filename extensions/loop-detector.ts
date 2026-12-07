@@ -162,7 +162,7 @@ export class LoopDetector {
 		}
 
 		// 检查 2: 连续被拒绝次数是否已触顶
-		if (this.consecutiveDenials >= this.denialThreshold) {
+		if (this.consecutiveDenials >= this.denialThreshold && this.lastToolName === toolName && this.lastInputKey === currentKey) {
 			const hardLimit = this.denialThreshold * this.hardLimitMultiplier;
 			const isHardLimit = this.consecutiveDenials >= hardLimit;
 			const warningMessage = isHardLimit
